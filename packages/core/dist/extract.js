@@ -19,23 +19,9 @@ export const EXTRACT_TOKEN_CEILING = 16384;
 /** Hard extraction deadline; write.llmTimeoutMs overrides it explicitly. */
 export const DEFAULT_EXTRACT_TIMEOUT_MS = 120000;
 
-/**
- * Output ceiling for one extraction call.
- *
- * The digest is capped at 6,000 chars, so sizing the response by the digest
- * alone would never leave room for the memories built from it. Reserve a fixed
- * 4,096-token response allowance plus two output tokens per digest char, round
- * up to a 1 KiB step, then clamp into [FLOOR, cap]. `cap` is the configured
- * upper bound (extractLlm.maxTokens, default 16384).
- *
- * Examples: 500 chars -> 5120; 3,000 chars -> 10240; 6,000 chars -> 16384.
- */
-export function extractMaxTokens(digestChars, cap = EXTRACT_TOKEN_CEILING) {
-    const ceiling = Number.isFinite(cap) && cap > 0 ? Math.floor(cap) : EXTRACT_TOKEN_CEILING;
-    if (ceiling <= EXTRACT_TOKEN_FLOOR)
-        return ceiling;
-    const suggested = Math.ceil((EXTRACT_TOKEN_FLOOR + 2 * Math.max(0, Math.trunc(digestChars))) / 1024) * 1024;
-    return Math.min(ceiling, Math.max(EXTRACT_TOKEN_FLOOR, suggested));
+/** Budget at most 640 tokens per entry plus the JSON envelope. */
+export function extractMaxTokens(_digestChars, cap = 4096, slots = 6) {
+    return Math.min(cap, 256 + 640 * Math.min(6, Math.max(1, slots)));
 }
 export const DEFAULT_EXTRACT_PROMPT = `You extract durable memory from a coding-assistant session transcript.
 Return JSON only: {"memories": [ {"title": string, "description": string (one sentence, <=160 chars), "content": string (markdown, 3-12 lines), "type": "user"|"feedback"|"project"|"reference", "scope": "user"|"project", "category": string, "tags": string[], "entities": string[], "importance": number (0-10), "confidence": number (0-1), "links": string[] (existing memory ids only), "supersedes": string[], "evidence": string[] (role@turn-N), "evidenceRefs": [{"session": string, "seq": number}], "aliases": string[]} ]}
@@ -90,7 +76,7 @@ function digestBatch(messages, maxChars, session) {
     return { text: lines.join("\n"), refs, lineCount: lines.length };
 }
 /** Existing-memory list for dedupe context: `[id] (type) title — description`. */
-export function buildExistingList(existing, max = 60) {
+export function buildExistingList(existing, max = 8) {
     return existing
         .slice(0, max)
         .map((m) => `- [${m.id}] (${m.type}) ${m.title} — ${m.description}`)
@@ -288,7 +274,7 @@ export async function runExtractionAttempt(llm, config, input) {
     // ask with the digest so short sessions stay cheap and long ones get room.
     const capRaw = config.extractLlm?.maxTokens;
     const cap = Number.isFinite(capRaw) && capRaw > 0 ? Math.floor(capRaw) : EXTRACT_TOKEN_CEILING;
-    const maxTokens = extractMaxTokens(digestChars, cap);
+    const maxTokens = extractMaxTokens(digestChars, cap, input.evidenceOnly?.length ?? 6);
     const home = config.home ?? resolveHome();
     const asset = resolvePrompt(home, "extract", DEFAULT_EXTRACT_PROMPT);
     const existingList = buildExistingList(input.existing) || "(none)";
@@ -347,7 +333,7 @@ export async function runExtractionAttempt(llm, config, input) {
     const request = {
         // Caller hint only: adapters fall back to prompt.length when absent.
         meta: { digestChars },
-        system: `${asset.system}\nExtend the output schema and examples above with evidenceRefs and aliases. The session is ${JSON.stringify(input.sessionId ?? null)}. In [turn N], N is the event sequence number, not a conversation turn number. Do not use N to infer conversation length. Every memory supported by marked lines must include 1–3 locators copied from those lines as evidence: ["role@turn-N"] or evidenceRefs: [{"session": session, "seq": N}]. For example, [turn 1234] user: ... becomes "user@turn-1234". If only unmarked lines support the memory, use []. Never invent locators. aliases is an array of user query phrasings; use [] when unsupported.`,
+        system: `${asset.system}\nExtend the output schema and examples above with evidenceRefs and aliases. The session is ${JSON.stringify(input.sessionId ?? null)}. In [turn N], N is the event sequence number, not a conversation turn number. Do not use N to infer conversation length. Every memory supported by marked lines must include 1–3 locators copied from those lines as evidence: ["role@turn-N"] or evidenceRefs: [{"session": session, "seq": N}]. For example, [turn 1234] user: ... becomes "user@turn-1234". If only unmarked lines support the memory, use []. Never invent locators. Required field on each memory: "aliases": string[]. Copy short alternative user phrasings supported by the transcript, e.g. {"title":"原文区","aliases":["会话备份放哪"]}. Use [] without a supported phrasing.`,
         prompt: input.evidenceOnly ? userPrompt+'\nResolve only the following pending slots using supported event coordinates. Copy the slot key into pendingKey, even if you rewrite the title. Omit unrelated memories: '+JSON.stringify(input.evidenceOnly) : userPrompt,
         temperature: 0,
         purpose: 'extraction',

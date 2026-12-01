@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import { join, relative, isAbsolute, sep } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { archives, readArchive } from './archive.js';
+import {redactFields} from '@harnmem/core';
 
 export const explicitAlias = s => /^(?:记住[，,：:]?\s*)?(mem_[\w-]+)\s*(?:的别名是|又名|也叫|alias:)\s*([\p{L}\p{N}_-]{1,32})$/iu.exec(s);
 function tokenize(s){
@@ -179,7 +180,7 @@ export async function dream(engine, options = {}, onlySession, window) {
     for (const c of [...seen.values()].sort((a,b) => b.score-a.score || a.time-b.time)) {
         const hash = createHash('sha256').update(c.sentence.slice(0,24)).digest('hex');
         const { score, ...row } = c;
-        const receipt = onlySession || window ? { kind:'auto-dream', candidate:row } : {kind:'presented'};
+        const receipt = onlySession || window ? redactFields({ kind:'auto-dream', candidate:row }) : {kind:'presented'};
         const prior=await engine.store.exclusive(()=>publishReceipt(join(dir,hash+'.json'),receipt,validReviewed));
         if(prior==='valid') continue;
         if(prior==='corrupt') recovered.push('reviewed/'+hash+'.json');

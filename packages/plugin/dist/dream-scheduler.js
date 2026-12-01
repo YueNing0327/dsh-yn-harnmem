@@ -2,117 +2,218 @@ import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { lockHome } from '@harnmem/core';
-import { archives, readArchive } from './archive.js';
-import { runReview } from './dream-review.js';
-import { checkMaintenance, maintenanceSuffix } from './maintenance.js';
-
-const delays = [1000,5000,15000,30000,60000];
+import { classifySignals, readDreamSignals, symptomKey, evidenceKey } from './dream-signals.js';
+const MINUTE=60_000, DAY=86_400_000, RETRY=[1000,5000,15000,30000];
 const localDay = d => [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');
-function shift(day, n) { const date = new Date(day+'T12:00:00'); date.setDate(date.getDate()+n); return localDay(date); }
-export function calendar(now,time) {
-    const today = localDay(new Date(now));
-    const at = +new Date(today+'T'+time+':00');
-    const fireDay = now >= at ? today : shift(today,-1);
-    return {day:shift(fireDay,time<'12:00'?-1:0),next:now<at?at:+new Date(shift(today,1)+'T'+time+':00')};
+function shift(day,n) { const d=new Date(day+'T12:00:00'); d.setDate(d.getDate()+n); return localDay(d); }
+export function calendar(now,time='23:00') {
+    if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw Error('invalid dreamTime');
+    const today=localDay(new Date(now)), at=+new Date(today+'T'+time+':00');
+    return {day:now>=at?today:shift(today,-1),next:now<at?at:+new Date(shift(today,1)+'T'+time+':00')};
 }
-function windowOf(day) { return {start:+new Date(day+'T00:00:00'),end:+new Date(shift(day,1)+'T00:00:00')}; }
 async function save(file,data) {
-    const tmp=file+'.prepare';
-    await fs.writeFile(tmp,JSON.stringify(data)+'\n',{flush:true});
-    await fs.rename(tmp,file);
-}
-async function archived(target,id) {
-    const files=(await archives(target)).get(target);
-    return files && (await readArchive(files,target)).events.some(e=>e.type==='user/message' && e.id===id && e.source==='harnmem-dream');
-}
-// The reservation records the exact destination BEFORE append. A missing ack is
-// reconciled against the destination log, never blindly redirected to another session.
-export class DreamScheduler {
-    constructor(manager, review=runReview) {
-        this.manager=manager; this.review=review; this.cfg=manager.settings.governance;
-        this.dir=join(manager.settings.home,'dream','scheduler'); this.file=join(this.dir,'ledger.json');
+    const bytes=JSON.stringify(data)+'\n';
+    if(file.endsWith('ledger-v2.json')) {
+        const previous=await fs.readFile(file,'utf8').catch(e=>{if(e.code!=='ENOENT')throw e;return null;});
+        if(previous===bytes || (!previous && bytes===JSON.stringify(blank())+'\n')) return;
+        if(previous) {
+            const prior=JSON.parse(previous);
+            for(const [lane,run] of Object.entries(data.runs)) {
+                const old=prior.runs[lane];
+                if(run?.status!=='pending' || old?.status!=='pending' || run.attempts!==0 || old.attempts!==0)continue;
+                // A never-executed queue entry gets a fresh id/creation time each tick.
+                prior.runs[lane]={...old,id:run.id,createdAt:run.createdAt};
+            }
+            if(JSON.stringify(prior)===JSON.stringify(data))return;
+        }
     }
-    active(id) {
-        return [...this.manager.states.values()].filter(s=>s.engine && !s.engine.config?.readOnly && !s.readOnly && !s.closed && !s.ending && (!id || s.sessionId===id))
-            .sort((a,b)=>(b.lastActive??b.startedAt)-(a.lastActive??a.startedAt))[0];
+    const tmp=file+'.'+randomUUID()+'.prepare';
+    try { await fs.writeFile(tmp,bytes,{flag:'wx',flush:true}); await fs.rename(tmp,file); }
+    finally { await fs.rm(tmp,{force:true}); }
+}
+const blank=()=>({version:2,seen:{},evidence:{},days:{},last:{},runs:{mechanical:null,judgment:null},fallbackThrough:null});
+async function load(file) {
+    let row;
+    try { row=JSON.parse(await fs.readFile(file,'utf8')); } catch(e) { if(e.code==='ENOENT') return blank(); throw e; }
+    // This file is exclusively v2. Legacy session-delivery state is never imported.
+    if(row.version!==2 || !row.runs || !row.seen || !row.evidence || !row.days || !row.last) throw Error('invalid dream ledger v2; explicit migration required');
+    for(const r of Object.values(row.runs)) if(r && (!['pending','running','done','failed'].includes(r.status) || !Number.isInteger(r.attempts) || r.attempts<0 || r.attempts>5 || !Array.isArray(r.items) || r.items.length>20)) throw Error('invalid dream run');
+    return row;
+}
+function pidAlive(pid) {
+    if(!Number.isInteger(pid) || pid<=0) return true;
+    try { process.kill(pid,0); return true; } catch(e) { return e.code!=='ESRCH'; }
+}
+export class DreamScheduler {
+    constructor(manager,options={}) {
+        if(typeof options!=='object' || options===null) throw Error('dream scheduler requires options object');
+        this.manager=manager; this.options=options; this.cfg=manager.settings.governance ?? {};
+        this.dir=join(manager.settings.home,'dream','scheduler'); this.file=join(this.dir,'ledger-v2.json');
+        this.clock=options.now ?? Date.now; this.leaseMs=options.leaseMs ?? 120_000;
+        this.judgmentIdleMs=options.judgmentIdleMs ?? 30*MINUTE;
+        this.dailyLimit=options.judgmentDailyLimit ?? 2;
+        this.missingDisplayThreshold=options.missingDisplayThreshold ?? 5;
+        if(!Number.isInteger(this.missingDisplayThreshold) || this.missingDisplayThreshold<1) throw Error('invalid missingDisplayThreshold');
+        if(this.judgmentIdleMs<15*MINUTE || this.judgmentIdleMs>30*MINUTE || ![1,2].includes(this.dailyLimit) || this.leaseMs<1000) throw Error('invalid dream scheduler limits');
+        this.readSignals=options.readSignals ?? readDreamSignals;
+    }
+    idle(now,lane) {
+        const s=this.options.activity?.snapshot(now);
+        return s?.known===true && s.busy===false && Number.isFinite(s.idleSince) && s.idleSince<=now && now-s.idleSince >= (lane==='mechanical'?3*MINUTE:this.judgmentIdleMs);
     }
     wake() {
-        if (this.closed || !this.cfg.dreamSchedule) return;
+        if(this.closed || this.halted || !this.cfg.dreamSchedule) return;
         clearTimeout(this.timer);
-        if (this.busy) { this.again=true; return; }
-        this.busy=this.tick().catch(e=>{this.manager.log.error('dream.schedulerFailed',{error:e.message});return delays[0];}).then(ms=>{
+        if(this.busy) return;
+        this.busy=this.tick().then(ms=>{ this.infraFailures=0; return ms; }).catch(e=>{
+            this.manager.log?.error('dream.schedulerFailed',{error:e.message});
+            this.infraFailures=(this.infraFailures??0)+1;
+            return RETRY[Math.min(this.infraFailures-1,RETRY.length-1)];
+        }).then(ms=>{
             this.busy=null;
-            if (!this.closed) this.timer=setTimeout(()=>this.wake(),this.again?1:Math.max(1,Math.min(ms,60000))).unref();
-            this.again=false;
+            if(!this.closed) this.timer=setTimeout(()=>this.wake(),Math.max(1,Math.min(ms,MINUTE))).unref();
         });
     }
-    async close() {this.closed=true;clearTimeout(this.timer);await this.busy;}
-    async tick(now=Date.now()) {
-        if (!this.cfg.dreamSchedule || this.manager.settings.readOnly || (this.manager.states.size && [...this.manager.states.values()].every(s=>s.readOnly || s.engine?.config?.readOnly))) return Infinity;
+    async close() { this.closed=true; clearTimeout(this.timer); this.controller?.abort(Error('scheduler closed')); await this.busy; await this.inFlight; }
+    tick(now=this.clock()) {
+        if(this.inFlight) return this.inFlight;
+        this.inFlight=this.step(now).finally(()=>{this.inFlight=null;});
+        return this.inFlight;
+    }
+    async locked(fn) { return lockHome({home:this.dir},fn,false); }
+    async leaseLive(run,now) {
+        if (!Number.isSafeInteger(run?.pid) || !Number.isFinite(run.startedAt) || !Number.isFinite(run.expiresAt) ||
+            typeof run.token!=='string' || !run.token) return false;
+        let heartbeat;
+        try { heartbeat=JSON.parse(await fs.readFile(join(this.dir,run.token+'.heartbeat.json'),'utf8')); } catch(e) { if(e.code!=='ENOENT') throw e; }
+        const heartbeatValid = heartbeat?.token===run.token && heartbeat.pid===run.pid && heartbeat.startedAt===run.startedAt &&
+            Number.isFinite(heartbeat.heartbeatAt) && Number.isFinite(heartbeat.expiresAt) && heartbeat.expiresAt>=heartbeat.heartbeatAt;
+        const expires=heartbeatValid ? Math.max(run.expiresAt,heartbeat.expiresAt) : run.expiresAt;
+        // Never steal from a living/unknown process even after a long event-loop pause.
+        return expires>now || pidAlive(run.pid);
+    }
+    async step(now) {
+        if(this.closed || !this.cfg.dreamSchedule || this.manager.settings.readOnly) return Infinity;
         await fs.mkdir(this.dir,{recursive:true});
-        return lockHome({home:this.dir},async()=>{
-            let row;
-            try {row=JSON.parse(await fs.readFile(this.file,'utf8'));}
-            catch(e){if(e.code!=='ENOENT')throw e;}
-            if (row && (!['pending','delivered','done'].includes(row.status) || !/^\d{4}-\d{2}-\d{2}$/.test(row.day))) throw Error('invalid dream ledger');
-            const {day,next}=calendar(now,this.cfg.dreamTime);
-            if (!row || row.day<day && (row.status==='done' || row.status==='pending' && !row.target)) {
-                const due = row?.time && row.time!==this.cfg.dreamTime && row.status==='done' ? shift(row.day,1) : day;
-                row={day:due,time:this.cfg.dreamTime,status:'pending',id:'dream-'+randomUUID(),lastDone:row?.lastDone??null};
-                await save(this.file,row); (this.active()?.log??this.manager.log).info('dream.pending',{day:row.day});
+        if(!this.legacyChecked) {
+            // Read-only compatibility probe; old done/delivered/target/seq never authorize or suppress v2 work.
+            try { await fs.readFile(join(this.dir,'ledger.json'),'utf8'); } catch(e) { if(e.code!=='ENOENT') throw e; }
+            this.legacyChecked=true;
+        }
+        const signals=await this.readSignals({home:this.manager.settings.home,now});
+        const reserved=await this.locked(async()=>{
+            const ledger=await load(this.file), {day,next}=calendar(now,this.cfg.dreamTime ?? '23:00');
+            const today=localDay(new Date(now));
+            for(const r of Object.values(ledger.runs)) {
+                if(r?.status!=='running') continue;
+                if(await this.leaseLive(r,now)) return null;
+                r.status=r.attempts>=5?'failed':'pending'; r.error='expired lease after owner exit'; r.retryAt=now;
             }
-            if (row.status==='done') return next-now;
-            if (now<row.retryAt) return row.retryAt-now;
-            const state=this.active(row.target), log=state?.log??this.manager.log;
-            try {
-                if (row.status==='pending') {
-                    if (!state && row.target) {
-                        if (await archived(row.target,row.id)) row.status='delivered';
-                        else throw Error('awaiting original destination checkpoint');
-                    } else if (!state) return next-now;
-                    else {
-                        const session=state.agent.session;
-                        const reserved=Boolean(row.target);
-                        if (!row.target) {
-                            const facts={...row.facts,...await this.review(state,windowOf(row.day),this.cfg)};
-                            if (this.cfg.maintenanceCheck !== false) facts.maintenance=await checkMaintenance(state.engine.config,now);
-                            else delete facts.maintenance;
-                            if (state.closed || state.ending) return 1;
-                            Object.assign(row,{facts,target:state.sessionId,seq:session.seq,pid:process.pid});
-                            await save(this.file,row);
-                        }
-                        let found=false;
-                        if (reserved) {
-                            found=session.deriveMessages().some(m=>m.id===row.id && m.source?.kind==='harnmem-dream');
-                            if (!found) {
-                                // Compaction hides messages. Only contiguous raw archive evidence
-                                // for the entire suffix can establish absence at this destination.
-                                const files=(await archives(row.target)).get(row.target);
-                                const history=files && await readArchive(files,row.target);
-                                found=history?.events.some(e=>e.id===row.id && e.source==='harnmem-dream');
-                                if (!found && session.seq!==row.seq && (!history || session.seq<row.seq || history.events.filter(e=>e.seq>=row.seq && e.seq<session.seq).length!==session.seq-row.seq)) throw Error('incomplete original destination history');
-                            }
-                        }
-                        if (!found) {
-                            const f=row.facts;
-                            const text='该做梦了。回顾日 '+row.day+'；候选 '+f.candidates+'；回执待判 '+f.pending+'；上次定时做梦 '+(row.lastDone??'无记录')+'；回执目录 '+f.reviewed+(this.cfg.maintenanceCheck === false ? '' : maintenanceSuffix(f.maintenance));
-                            session.append('user/message',{id:row.id,role:'user',source:{kind:'harnmem-dream'},content:[{type:'text',text}]},{surfaceOp:'append'});
-                        }
-                        const durable = await this.manager.ctx.sessions.flush(session);
-                        if (durable !== true) throw Error('no durability listener');
-                        row.status='delivered';
-                    }
-                    await save(this.file,row);log.info('dream.delivered',{day:row.day,target:row.target});
+            const candidates=classifySignals(signals,ledger,now,this.options.debtThreshold,this.missingDisplayThreshold);
+            // One fallback for the latest due date; never replay every missed day.
+            const fallback=(!ledger.fallbackThrough || ledger.fallbackThrough<day) && !(ledger.days[day]>0) && !(ledger.days[today]>0);
+            let chosen;
+            for(const lane of ['mechanical','judgment']) {
+                let run=ledger.runs[lane];
+                if(run?.status==='failed' && lane==='judgment' && run.error==='dream reviewer unavailable or no candidate selected') {
+                    const previous=new Set(run.items.map(evidenceKey));
+                    const fresh=candidates.judgment.filter(item=>!previous.has(evidenceKey(item)));
+                    // A runtime run id binds its exact items. Keep the deferred batch intact.
+                    if(fresh.length) {
+                        const deferred=run;
+                        run={id:'dream-'+randomUUID(),lane,status:'pending',attempts:0,items:fresh.slice(0,20),day:today,reason:'symptoms',createdAt:now,serviceRetry:true,deferredBatch:deferred};
+                        ledger.runs[lane]=run;
+                    } else {run.status='pending';run.attempts=0;run.retryAt=now+MINUTE;run.serviceRetry=true;}
                 }
-                row.status='done';row.lastDone=new Date(now).toISOString();delete row.retryAt;
-                await save(this.file,row); log.info('dream.done',{day:row.day});return row.day<day?1:next-now;
-            } catch(e) {
-                // Re-read the last committed stage: a failed rename must not advance it.
-                const prior=JSON.parse(await fs.readFile(this.file,'utf8'));
-                const ms=delays[Math.min(prior.failures??0,delays.length-1)];
-                prior.failures=(prior.failures??0)+1;prior.retryAt=now+ms;
-                await save(this.file,prior);log.error('dream.retry',{day:prior.day,delayMs:ms,error:e.message});return ms;
+                if(run?.status==='failed') continue;
+                const callback=lane==='mechanical'?this.options.runMechanical:this.options.runJudgment;
+                if(typeof callback!=='function') continue;
+                // Re-evaluate queued, never-executed work: symptoms may have been repaired elsewhere.
+                if(run?.status==='pending' && run.attempts===0 && !run.serviceRetry) {
+                    ledger.runs[lane]=null; run=null;
+                }
+                if(!run || run.status==='done') {
+                    const items=candidates[lane].sort((a,b)=>(b.score??0)-(a.score??0)||symptomKey(a).localeCompare(symptomKey(b))).slice(0,20);
+                    if(!items.length && !(lane==='judgment' && fallback)) continue;
+                    run={id:'dream-'+randomUUID(),lane,status:'pending',attempts:0,items,day:today,dueDay:lane==='judgment'&&fallback?day:null,reason:items.length?'symptoms':'fallback',createdAt:now};
+                    ledger.runs[lane]=run;
+                }
+                if(!this.idle(now,lane)) {run.deferred='activity';continue;}
+                const cooldown=lane==='mechanical'?10*MINUTE:6*60*MINUTE;
+                if(now-(ledger.last[lane]??-Infinity)<cooldown || now<(run.retryAt??0)) continue;
+                if(lane==='judgment' && run.attempts===0 && !run.serviceRetry && (ledger.days[today]??0)>=this.dailyLimit) continue;
+                if(run.attempts>=5) {run.status='failed';continue;}
+                if(lane==='judgment' && run.attempts===0 && !run.serviceRetry) ledger.days[today]=(ledger.days[today]??0)+1;
+                run.status='running'; run.attempts++; run.pid=process.pid; run.startedAt=now; run.heartbeatAt=now; run.token=randomUUID(); run.expiresAt=now+this.leaseMs;
+                delete run.deferred;
+                chosen=structuredClone(run); break;
             }
-        },false);
+            await save(this.file,ledger);
+            return chosen ?? {wait:Math.min(MINUTE,next-now)};
+        });
+        if(!reserved || reserved.wait!=null) return reserved?.wait??MINUTE;
+        return this.execute(reserved);
+    }
+    async execute(run) {
+        const controller=new AbortController(); this.controller=controller;
+        const assertLease=async()=>{
+            if(controller.signal.aborted) throw controller.signal.reason;
+            if(this.closed || !this.idle(this.clock(),run.lane)) throw Error('foreground activity resumed');
+            return this.locked(async()=>{
+                const current=(await load(this.file)).runs[run.lane];
+                if(current?.status!=='running' || current.token!==run.token) throw Error('dream lease lost');
+                return true;
+            });
+        };
+        const heartbeatFile=join(this.dir,run.token+'.heartbeat.json');
+        let heartBusy=false, heartWork=Promise.resolve();
+        const heartbeat=()=>{
+            if(heartBusy) return;
+            heartBusy=true;
+            heartWork=(async()=>{await assertLease(); const heartbeatAt=this.clock(); run.heartbeatAt=heartbeatAt; run.expiresAt=heartbeatAt+this.leaseMs; await save(heartbeatFile,{pid:run.pid,startedAt:run.startedAt,heartbeatAt,token:run.token,expiresAt:run.expiresAt});})()
+                .catch(e=>controller.abort(e)).finally(()=>{heartBusy=false;});
+        };
+        const timer=setInterval(heartbeat,Math.min(1000,this.leaseMs/3)).unref();
+        let result,error;
+        let consumed=new Set();
+        try {
+            await assertLease();
+            const callback=run.lane==='mechanical'?this.options.runMechanical:this.options.runJudgment;
+            result=await callback({runId:run.id,lane:run.lane,items:structuredClone(run.items),day:run.day,reason:run.reason,maxItems:20,signal:controller.signal,assertLease});
+            if(result?.status!=='done') throw Error('dream runner did not acknowledge done');
+            if(run.lane==='judgment') {
+                const keys=result.consumedEvidenceKeys ?? [];
+                const allowed=new Set(run.items.filter(s=>typeof s.evidenceKey==='string' && s.evidenceKey).map(evidenceKey));
+                if(!Array.isArray(keys) || keys.some(k=>typeof k!=='string' || !allowed.has(k))) throw Error('invalid consumedEvidenceKeys');
+                consumed=new Set(keys);
+            }
+            if(controller.signal.aborted) throw controller.signal.reason;
+        } catch(e) {error=e;}
+        finally { clearInterval(timer); await heartWork; if(controller.signal.aborted && !error) error=controller.signal.reason; this.controller=null; }
+        const now=this.clock();
+        await this.locked(async()=>{
+            const ledger=await load(this.file), current=ledger.runs[run.lane];
+            if(current?.token!==run.token || current.status!=='running') throw Error('dream lease lost before commit');
+            if(error) {
+                current.error=String(error.message??error); current.status=current.attempts>=5?'failed':'pending';
+                current.retryAt=now+(RETRY[current.attempts-1]??0);
+            } else {
+                current.status='done'; current.finishedAt=now; ledger.last[run.lane]=now;
+                for(const s of run.items) {
+                    if(run.lane==='mechanical') ledger.seen[symptomKey(s)]=now;
+                    else if(s.evidenceKey && consumed.has(evidenceKey(s))) {
+                        ledger.seen[symptomKey(s)]=now;
+                        ledger.evidence[evidenceKey(s)]=run.id;
+                    }
+                }
+                if(run.lane==='judgment') ledger.fallbackThrough=calendar(now,this.cfg.dreamTime??'23:00').day;
+                if(current.deferredBatch)ledger.runs[run.lane]=current.deferredBatch;
+                // Result bodies can contain memory text: persist counts only.
+                current.summary={changed:Number.isFinite(result.changed)?result.changed:null,pending:Number.isFinite(result.pending)?result.pending:null};
+            }
+            await save(this.file,ledger);
+        });
+        await fs.rm(heartbeatFile,{force:true});
+        return error ? RETRY[run.attempts-1]??MINUTE : MINUTE;
     }
 }

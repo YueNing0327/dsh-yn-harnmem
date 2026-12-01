@@ -1,27 +1,31 @@
+import { bm25TermScore, compareLexical, lexicalEvidence, lexicalProfile, sourceTermBag } from './lexical-source.js';
 import { committedView } from './committed-view.js';
 import { sensitiveText } from './record-policy.js';
 import { poolOf } from './pool.js';
 import {appendShadowRows} from './shadow-log.js';
 import { join } from "node:path";
 import { ABSTAIN_LEX_DEFAULT, budgetOf, retrievalOf } from "./config.js";
-import { expandQueryTerms, extractSnippet, parseTimeExpression, tokenize } from "./text.js";
+import { extractSnippet, parseTimeExpression } from "./text.js";
 import { isStale } from "./lifecycle.js";
-import { clamp, estimateTokens, jaccard, sortedUnique } from "./util.js";
+import { clamp, estimateTokens } from "./util.js";
+import { hotBudgetCaps, layoutAuditRows } from "./hot-coverage.js";
+import { admitIndexHealth, indexHealthIssues } from "./index-health.js";
 import { sharedRecords, sharedIndex } from './shared-layer.js';
 const HOUR = 3600000;
-/**
- * Synonym-expanded query terms are weaker evidence than the user's own words.
- * They still count for candidate discovery and for an expansion-only match
- * (otherwise a "go live" -> "deploy" query would abstain), but at 35% so an exact
- * rare-token hit (S9 longtail) is never outranked by a synonym strong distractor.
- */
-const EXPANSION_EVIDENCE_WEIGHT = 0.35;
+const AUTHORED = lexicalProfile('authored_note');
+const aliasKey = value => value.normalize('NFKC').trim().toLowerCase();
+const matchesAlias = (row, key) => row.aliases?.some(alias => aliasKey(alias) === key);
+// Index metadata and source bytes must belong to the *selected* physical shard.
+// Never derive a filesystem location from a record's self-reported scope/project.
+function inShard(row, shard) {
+    return row && row.scope === shard.scope && (shard.scope !== 'project' || row.project === shard.project);
+}
 // Only reconsider a legacy refusal. Overlapping Han bigrams need a wider match
 // than space-delimited words. Never pool isolated hits across documents.
 const HAN_BIGRAM = /^\p{Script=Han}{2}$/u;
 // Avoid treating overlapping pronoun, particle and question-frame pairs as topic evidence.
 const HAN_FRAME_CHAR = /[我你他她它的是了在过有个吗呢么怎哪什些多少请为把给与和及到来去从做能该要将会这那]/u;
-function hasLocalEvidence(baseTerms, picked) {
+function hasLocalEvidence(baseTerms, picked, corpus) {
     if (!picked.length) return false;
     const words = baseTerms.filter(term => !/^\d+$/.test(term));
     const han = words.some(term => /\p{Script=Han}/u.test(term));
@@ -31,9 +35,10 @@ function hasLocalEvidence(baseTerms, picked) {
             const posts = index.postings.get(word);
             if (!posts?.has(docIdx)) continue;
             hits++;
-            if (han && posts.size * 3 >= index.docs.length && HAN_BIGRAM.test(word) && !HAN_FRAME_CHAR.test(word)) topicalPair = true;
-            if (posts.size * 2 <= index.docs.length) distinctive++;
-            if (posts.size * 4 >= 3 * index.docs.length) recurring = true;
+            const df = corpus.df.get(word);
+            if (han && df * 3 >= corpus.size && HAN_BIGRAM.test(word) && !HAN_FRAME_CHAR.test(word)) topicalPair = true;
+            if (df * 2 <= corpus.size) distinctive++;
+            if (df * 4 >= 3 * corpus.size) recurring = true;
         }
         // Repeated query vocabulary supports a topic even when conversational framing
         // pads a Chinese question with unmatched bigrams. Require local co-occurrence.
@@ -71,29 +76,8 @@ export class Retriever {
             out.push({ scope: "project", project, name: project });
         return out;
     }
-    queryTerms(query) {
-        const config = retrievalOf(this.deps.config);
-        const base = sortedUnique(tokenize(query, { stopwords: true, query: true }));
-        if (!config.synonyms)
-            return base;
-        let synonyms = new Map();
-        try {
-            synonyms = this.deps.loadSynonyms();
-        }
-        catch {
-            synonyms = new Map();
-        }
-        return sortedUnique(expandQueryTerms(base, synonyms));
-    }
-    /** Original (non-synonym-expanded) query terms; used for ranking strength. */
-    baseQueryTerms(query) {
-        return sortedUnique(tokenize(query, { stopwords: true, query: true }));
-    }
-    /**
-     * Eligibility filter shared by lexical scoring and link diffusion. Kept out
-     * of the per-shard scorer so link-boosted docs get the same status/as-of/
-     * entity/time-window treatment as lexically matched ones.
-     */
+    // Authored notes use the pilot tokenizer on the literal query, with no expansion.
+    // Record aliases are indexed as first-class text, not navigation boosts.
     isEligible(doc, opts) {
         if (doc.status === "dropped")
             return false;
@@ -123,46 +107,99 @@ export class Retriever {
         }
         return true;
     }
-    /**
-     * Final score for one candidate. `lex` combines relative BM25 strength with
-     * BM25 saturation: raw/(raw+2) alone loses the exact-rare-token advantage
-     * (S9: gold raw 37.9 -> .950 vs distractor .919); minmax/maxRaw separates the
-     * best match (gold ~.95 vs distractor ~.31) while absolute weak matches stay
-     * low. ScoreParts.lex remains 0..1.
-     */
-    buildCandidate(index, docIdx, raw, maxRaw, link, weights) {
+    /** Diagnostics (including the old 0..1 refusal signal) never sort candidates. */
+    scoreParts(doc, evidence, maxEvidence, now) {
         const config = this.deps.config;
         const retrieval = retrievalOf(config);
-        const now = this.now();
-        const doc = index.docs[docIdx];
         const anchor = doc.lastUsed || doc.updated || doc.created;
         const hours = Math.max(0, (now - anchor) / HOUR);
-        const lex = raw > 0 && maxRaw > 0 ? (raw / maxRaw) * (raw / (raw + 2)) : 0;
-        // `raw` here is *effective* lexical evidence: base-term BM25 plus a discounted
-        // share of synonym-expanded matches (see EXPANSION_EVIDENCE_WEIGHT). This keeps
-        // the exact-rare-token ranking of S9 while leaving expansion-only hits above the
-        // abstain threshold.
-        const parts = {
+        const lex = (evidence / maxEvidence) * (evidence / (evidence + 2));
+        return {
             lex,
             imp: clamp(doc.importance / 10, 0, 1),
             conf: clamp(doc.confidence, 0, 1),
             rec: Math.pow(retrieval.decayPerHour, hours),
             use: clamp(Math.log1p(doc.usedCount) / Math.log1p(20), 0, 1),
             pin: doc.pinned ? 1 : 0,
-            link: clamp(link, 0, 1),
+            link: 0,
             stale: isStale(fakeRecord(doc), now, config) ? 1 : 0,
-            total: 0,
+            total: evidence,
         };
-        const score = weights.lex * parts.lex +
-            weights.imp * parts.imp +
-            weights.conf * parts.conf +
-            weights.rec * parts.rec +
-            weights.use * parts.use +
-            weights.pin * parts.pin +
-            weights.link * parts.link -
-            weights.stale * parts.stale;
-        parts.total = Number(score.toFixed(6));
-        return { doc, score, parts, index, docIdx };
+    }
+    /** Build the query's legal whole corpus, then score only its matching postings.
+     * DF, N and avgdl all use exactly this deduplicated scope/snapshot. No shard-local
+     * scores are combined, and the query path never tokenizes private record bodies. */
+    rankAuthored(layers, terms, eligible) {
+        const entries = new Map(), df = new Map();
+        let length = 0;
+        const byShard = layers.map(({index, shard}) => {
+            if (index.lexicalProfile?.signature !== AUTHORED.signature || index.lexicalProfile.version !== AUTHORED.version)
+                throw Error('incompatible authored lexical index');
+            const rows = new Array(index.docs.length);
+            for (const [docIdx, doc] of index.docs.entries()) {
+                if (!inShard(doc, shard) || !this.isEligible(doc, eligible) || entries.has(doc.id)) continue;
+                const candidate = {id:doc.id, doc, score:0, ordinal:entries.size, updated:doc.updated,
+                    created:doc.created, shard, index, docIdx};
+                entries.set(doc.id, candidate);
+                rows[docIdx] = candidate;
+                length += index.docLens[docIdx];
+            }
+            return rows;
+        });
+        const size = entries.size, avg = size ? length / size : 0;
+        for (const term of terms) {
+            const matches = [];
+            for (const [i, {index}] of layers.entries()) {
+                const postings = index.postings.get(term);
+                if (!postings) continue;
+                for (const [docIdx, tf] of postings) {
+                    const c = byShard[i][docIdx];
+                    if (c) matches.push([c, tf]);
+                }
+            }
+            df.set(term, matches.length);
+            for (const [c, tf] of matches)
+                c.score += bm25TermScore(AUTHORED, tf, matches.length, size, c.index.docLens[c.docIdx], avg);
+        }
+        const candidates = [];
+        for (const c of entries.values()) {
+            c.score = lexicalEvidence(c.score, c.score);
+            if (c.score > 0) candidates.push(c);
+        }
+        candidates.sort(compareLexical);
+        return {entries, size, df, candidates};
+    }
+    /** Exact legacy aliases are navigation only. Resolve in the same actual shard,
+     * verifying committed source, intermediate and target rows; a hidden/missing
+     * link never grants visibility. List distinct legal endpoints rather than pick one. */
+    async aliasNavigation(layers, corpus, query, eligible, opts, now) {
+        if (!query || eligible.asOf !== undefined || opts.includeHistory || opts.includeArchived) return null;
+        const key = aliasKey(query), ids = new Set();
+        const history = {...eligible, includeSuperseded:true};
+        for (const {index, shard, records} of layers) {
+            const visible = doc => inShard(doc, shard) && this.isEligible(doc, history) &&
+                (opts.includeSensitive === true || !doc.sensitive) && doc.validFrom <= now;
+            for (const old of index.docs) {
+                if (old.status !== 'superseded' || !old.supersededBy || !matchesAlias(old, key) || !visible(old)) continue;
+                let doc = old;
+                const seen = new Set();
+                while (doc && !seen.has(doc.id) && visible(doc)) {
+                    seen.add(doc.id);
+                    const r = records ? records.get(doc.id) : await this.deps.store.readRecord(shard, doc.id);
+                    if (!visible(r) || r.id !== doc.id || r.status !== doc.status ||
+                        r.validFrom !== doc.validFrom || r.validTo !== doc.validTo || r.supersededBy !== doc.supersededBy ||
+                        (doc === old && !matchesAlias(r, key))) break;
+                    if (doc.status === 'active') {
+                        if (!doc.supersededBy && (doc.validTo == null || doc.validTo > now) &&
+                            corpus.entries.get(doc.id)?.doc === doc) ids.add(doc.id);
+                        break;
+                    }
+                    if (doc.status !== 'superseded' || !doc.supersededBy) break;
+                    doc = index.docs[index.byId.get(doc.supersededBy)];
+                }
+            }
+        }
+        return ids.size ? {kind:'exact-alias', ids:[...ids].sort()} : null;
     }
     async search(opts) {
         const started = Date.now();
@@ -181,151 +218,31 @@ export class Retriever {
         const timeWindow = literalWindow && /[“「『‘"']/.test(query)
             ? parseTimeExpression(query.replace(/“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"\n]*"|(?<![A-Za-z0-9])'(?:[^'\n]|(?<=[A-Za-z])'(?=[A-Za-z]))*'(?![A-Za-z0-9])/gu, ' '), now)
             : literalWindow;
-        const terms = this.queryTerms(query);
-        const baseTerms = this.baseQueryTerms(query);
-        const weights = { ...retrieval.weights, ...(opts.weights ?? {}) };
-        const shards = opts.includeArchived && !config.sharedDir ? await this.deps.store.listShards() : this.shards(opts);
-        const indexes = [];
-        for (const shard of shards)
-            indexes.push(await this.deps.index.get(shard));
+        const terms = [...sourceTermBag('authored_note', {body:query}).tf.keys()];
+        const shards = this.shards(opts);
+        const layers = [];
+        for (const shard of shards) layers.push({shard, index:await this.deps.index.get(shard)});
         const overlay = sharedRecords(config.sharedDir);
-        if (overlay.length) indexes.push(sharedIndex(overlay,config));
-        const eligible = {
-            asOf,
-            includeSuperseded: Boolean(opts.includeHistory || opts.asOf),
-            includeArchived: Boolean(opts.includeArchived),
-            timeWindow,
-            entity: opts.entity,
-        };
-        const bm25 = { k1: retrieval.k1, b: retrieval.b };
-        // Pass 1: lexical scan across every loaded shard. Candidate discovery uses
-        // all query terms (including synonym expansions), but every candidate also
-        // carries a base-term score: synonym-only matches should not outrank an
-        // exact rare-token hit. Build the cross-shard id -> location map once so
-        // link hops can jump from a project doc to a user doc in O(1).
-        const where = new Map();
-        const lexical = new Map();
-        let maxRaw = 0;
-        const scan = () => {
-            for (const index of indexes) {
-                index.docs.forEach((doc, docIdx) => {
-                    if (!this.isEligible(doc, eligible))
-                        return;
-                    if (!where.has(doc.id))
-                        where.set(doc.id, { index, docIdx });
-                    if (terms.length === 0)
-                        return;
-                    const raw = index.score(terms, docIdx, bm25);
-                    if (raw <= 0)
-                        return;
-                    const rawBase = baseTerms.length === terms.length ? raw : index.score(baseTerms, docIdx, bm25);
-                    const evidence = rawBase + EXPANSION_EVIDENCE_WEIGHT * Math.max(0, raw - rawBase);
-                    lexical.set(doc.id, { index, docIdx, doc, raw, evidence });
-                    if (evidence > maxRaw)
-                        maxRaw = evidence;
-                });
-            }
-        };
-        scan();
-        // Relax only the implicit date window. Scope, history, entity and asOf stay in force.
-        if (timeWindow && lexical.size === 0) {
+        if (overlay.length) layers.push({shard:{scope:'shared', name:'shared'}, index:sharedIndex(overlay, config),
+            records:new Map(overlay.map(r => [r.id, r]))});
+        const eligible = {asOf, includeSuperseded:Boolean(opts.includeHistory || asOf !== undefined),
+            includeArchived:Boolean(opts.includeArchived), timeWindow, entity:opts.entity?.toLowerCase()};
+        let corpus = this.rankAuthored(layers, terms, eligible);
+        // Relax only the implicit window: scope, status, entity, and asOf still apply.
+        if (timeWindow && corpus.candidates.length === 0) {
             eligible.timeWindow = null;
-            where.clear();
-            scan();
+            corpus = this.rankAuthored(layers, terms, eligible);
         }
-        // Pass 2: two-hop link diffusion from the strongest raw hits (top-5 across
-        // all shards). A direct neighbor gets full hop-1 evidence and a 2-hop target
-        // gets half; targets may live in any loaded shard. Adjacency maps keep each
-        // hop O(degree). Full hop-1 weight is what lets a user-scope reference
-        // record (linked from a project decision) enter the top-10 next to its
-        // anchor in S5-style "the two belong together" questions.
-        const linkBoost = new Map();
-        if (terms.length > 0 && retrieval.linkDiffusion && lexical.size > 0) {
-            const seeds = [...lexical.values()]
-                .sort((a, b) => b.evidence - a.evidence || a.doc.id.localeCompare(b.doc.id))
-                .slice(0, 5);
-            const seedIds = new Set(seeds.map((seed) => seed.doc.id));
-            const hop1 = new Map();
-            const hop2 = new Map();
-            for (const seed of seeds) {
-                for (const neighbor of seed.index.linkNeighbors(seed.doc.id)) {
-                    if (seedIds.has(neighbor))
-                        continue;
-                    if (!hop1.has(neighbor))
-                        hop1.set(neighbor, 1.0);
-                    const location = where.get(neighbor);
-                    if (!location)
-                        continue;
-                    for (const second of location.index.linkNeighbors(neighbor)) {
-                        if (seedIds.has(second) || hop1.has(second))
-                            continue;
-                        if (!hop2.has(second))
-                            hop2.set(second, 0.5);
-                    }
-                }
-            }
-            for (const [id, boost] of hop1)
-                linkBoost.set(id, Math.max(linkBoost.get(id) ?? 0, boost));
-            for (const [id, boost] of hop2)
-                linkBoost.set(id, Math.max(linkBoost.get(id) ?? 0, boost));
-        }
-        // Pass 3: score lexical candidates plus link-only candidates.
-        const candidates = [];
-        const added = new Set();
-        for (const entry of lexical.values()) {
-            candidates.push(this.buildCandidate(entry.index, entry.docIdx, entry.evidence, maxRaw, linkBoost.get(entry.doc.id) ?? 0, weights));
-            added.add(entry.doc.id);
-        }
-        for (const [id, boost] of linkBoost) {
-            if (added.has(id))
-                continue;
-            const location = where.get(id);
-            if (!location)
-                continue;
-            candidates.push(this.buildCandidate(location.index, location.docIdx, 0, maxRaw, boost, weights));
-            added.add(id);
-        }
-        // Exact legacy aliases resolve to the current active successor, even when its
-        // eight displayed aliases are full. Historical queries keep their own ranking.
-        if (asOf === undefined && !opts.includeHistory && !opts.includeArchived && query) {
-            const key = query.normalize('NFKC').toLowerCase();
-            const targets = new Set();
-            for (const index of indexes) {
-                const byId = new Map(index.docs.map(doc => [doc.id, doc]));
-                for (const old of index.docs) {
-                    if (!old.supersededBy || !old.aliases?.some(a => a.normalize('NFKC').toLowerCase() === key)) continue;
-                    let next = old;
-                    const seen = new Set();
-                    while (next?.supersededBy && !seen.has(next.id)) {
-                        seen.add(next.id);
-                        next = byId.get(next.supersededBy);
-                    }
-                    if (next?.status === 'active' && where.has(next.id)) targets.add(next.id);
-                }
-            }
-            for (const id of targets) {
-                let candidate = candidates.find(c => c.doc.id === id);
-                if (!candidate) {
-                    const { index, docIdx } = where.get(id);
-                    candidate = this.buildCandidate(index, docIdx, 0, maxRaw, 0, weights);
-                    candidates.push(candidate);
-                }
-                candidate.parts.lex = 1;
-                candidate.score += 2;
-                candidate.parts.total = candidate.score;
-            }
-        }
-        candidates.sort((a, b) => b.score - a.score || a.doc.id.localeCompare(b.doc.id));
-        // Cap the MMR pool: diversification is O(pool * picked * jaccard), and S9
-        // produced ~2500 candidates (~170ms/query). Keep the strongest
-        // max(limit*10, 80); the sort above makes the cut deterministic.
-        const poolCap = Math.max(limit * 10, 80);
-        const pool = candidates.slice(0, poolCap);
-        const diversified = retrieval.mmr ? this.mmr(pool, limit, retrieval.mmrLambda) : pool.slice(0, limit);
+        const candidates = corpus.candidates;
+        const navigation = await this.aliasNavigation(layers, corpus, query, eligible, opts, now);
+        const topK = candidates.slice(0, limit);
+        const rankedIds = topK.map(({id, score}) => ({id, score, zeroEvidence:false}));
+        for (const c of candidates.slice(0, Math.max(topK.length, config.shadow === true ? 10 : 0)))
+            c.parts = this.scoreParts(c.doc, c.score, candidates[0].score, now);
         const budget = budgetOf(config).searchTokens;
         const picked = [];
         let tokens = 0;
-        for (const candidate of diversified) {
+        for (const candidate of topK) {
             const cost = this.renderHitCost(candidate);
             if (picked.length > 0 && tokens + cost > budget)
                 break;
@@ -333,41 +250,26 @@ export class Retriever {
             tokens += cost;
         }
         const abstained = this.shouldAbstain(terms, picked, query, retrieval.abstainLex) &&
-            (retrieval.abstainLex !== ABSTAIN_LEX_DEFAULT || !hasLocalEvidence(baseTerms, picked));
+            (retrieval.abstainLex !== ABSTAIN_LEX_DEFAULT || !hasLocalEvidence(terms, picked, corpus));
         if (config.shadow === true) {
             // Keep the reference threshold fixed when the live threshold is tuned.
             const wouldAbstain = this.shouldAbstain(terms, picked, query, ABSTAIN_LEX_DEFAULT);
-            const ranked = [...picked, ...candidates.filter(c => !picked.includes(c))].slice(0,10);
-            await this.#writeShadow(query, ranked, abstained, wouldAbstain, now, opts);
+            await this.#writeShadow(query, candidates.slice(0,10), abstained, wouldAbstain, now, opts);
         }
-        // An abstention with selected candidates is surfaced as low confidence;
-        // callers retain the refusal decision while still seeing ranked evidence.
-        if (abstained && picked.length === 0) {
-            return {
-                query,
-                total: 0,
-                results: [],
-                abstained: true,
-                lowConfidence: false,
-                debug: opts.debug
-                    ? { candidateCount: candidates.length, truncated: [], elapsedMs: Date.now() - started, shards: shards.map((s) => s.name) }
-                    : undefined,
-            };
-        }
+        // Keep the legacy rendered material and confidence decision separate from
+        // the unrounded, pre-budget IDs. Navigation alone is not answer evidence.
         const results = [];
         for (const candidate of picked) {
-            const shard = {
-                scope: candidate.doc.scope,
-                project: candidate.doc.project,
-                name: candidate.doc.shard,
-            };
-            const record = shard.scope === 'shared' ? overlay.find(r=>r.id === candidate.doc.id) : await this.deps.store.readRecord(shard, candidate.doc.id);
+            const shard = candidate.shard;
+            const record = shard.scope === 'shared' ? layers.at(-1).records.get(candidate.id) :
+                await this.deps.store.readRecord(shard, candidate.id);
+            if (!inShard(record, shard) || record.id !== candidate.id || record.status !== candidate.doc.status) continue;
             const sensitive = candidate.doc.sensitive === true || record?.sensitive === true;
             if (sensitive && opts.includeSensitive !== true) {
                 results.push({id: candidate.doc.id, title: sensitiveText(candidate.doc.title) ? "[敏感标题]" : candidate.doc.title, sensitive: true});
                 continue;
             }
-            const snippet = record ? extractSnippet(record.content, 400) : candidate.doc.description;
+            const snippet = extractSnippet(record.content, 400);
             results.push({
                 id: candidate.doc.id,
                 type: candidate.doc.type,
@@ -387,11 +289,14 @@ export class Retriever {
                 updated: candidate.doc.updated,
                 parts: opts.debug ? candidate.parts : undefined,
             });
-            if (!abstained && shard.scope !== 'shared') this.noteUsage(candidate.doc.id, candidate.doc.usedCount, now);
+            if (!abstained && !config.readOnly && shard.scope !== 'shared') this.noteUsage(candidate.doc.id, candidate.doc.usedCount, now);
         }
-        return {
+        const result = {
             query,
             total: candidates.length,
+            retrieval: rankedIds,
+            zeroEvidence: [],
+            navigation,
             results,
             abstained,
             lowConfidence: abstained && results.length > 0,
@@ -399,6 +304,8 @@ export class Retriever {
                 ? { candidateCount: candidates.length, truncated: [], elapsedMs: Date.now() - started, shards: shards.map((s) => s.name) }
                 : undefined,
         };
+        // Preserve the .8 JSON shape without serializing possibly sensitive bodies twice.
+        return Object.defineProperty(result, 'hits', {value:results, enumerable:false});
     }
     async #writeShadow(query, ranked, abstained, wouldAbstain, now, opts) {
         const top = ranked[0];
@@ -429,43 +336,7 @@ export class Retriever {
         const top = picked[0];
         if (!top)
             return true;
-        return top.parts.lex < threshold && top.parts.link === 0;
-    }
-    mmr(candidates, limit, lambda) {
-        const chosen = [];
-        const pool = [...candidates];
-        // docTerms are long arrays (dozens of CJK n-grams); jaccard() would allocate
-        // two Sets per comparison — O(pool * picked) allocations per query. Materialize
-        // each candidate's set once and reuse it for every comparison.
-        const termSets = new Map();
-        const setOf = (candidate) => {
-            let set = termSets.get(candidate);
-            if (!set) {
-                set = new Set(candidate.index.docTerms[candidate.docIdx] ?? []);
-                termSets.set(candidate, set);
-            }
-            return set;
-        };
-        while (pool.length > 0 && chosen.length < limit) {
-            let bestIdx = 0;
-            let bestValue = Number.NEGATIVE_INFINITY;
-            for (let i = 0; i < pool.length; i++) {
-                const candidate = pool[i];
-                let maxSim = 0;
-                for (const picked of chosen) {
-                    const sim = jaccard(setOf(candidate), setOf(picked));
-                    if (sim > maxSim)
-                        maxSim = sim;
-                }
-                const value = lambda * candidate.score - (1 - lambda) * maxSim;
-                if (value > bestValue) {
-                    bestValue = value;
-                    bestIdx = i;
-                }
-            }
-            chosen.push(pool.splice(bestIdx, 1)[0]);
-        }
-        return chosen;
+        return top.parts.lex < threshold;
     }
     renderHitCost(candidate) {
         const line = `- [${candidate.doc.type}] ${candidate.doc.title} — ${candidate.doc.description}`;
@@ -568,13 +439,34 @@ export class Retriever {
             hotEntries: budgetConfig.hotEntries,
             decayPerHour: retrievalOf(config).decayPerHour,
         });
-        if (layout.blockedIds.length)
-            if(!this.deps.config.readOnly && !committedView(this.deps.store).active) await this.deps.store.audit({ts: now, kind: 'sensitive_block', ids: layout.blockedIds});
+        // Index health (S4). Cheap tier each render; the deep scan and the
+        // id-existence probes are throttled per home, and the rows are only
+        // appended when the finding changes (see index-health.js).
+        let health = [];
+        try {
+            const raw = await indexHealthIssues({
+                home: this.deps.store.home, store: this.deps.store, shards, indexes, docs, now,
+                isKnownOutside: id => this.findShardFor(id).then(Boolean),
+            });
+            health = admitIndexHealth(raw, { home: this.deps.store.home, now });
+        } catch { health = []; }
+        // Structured dream-scheduler symptoms + one coverage row per render
+        // (first row = the historical sensitive_block line). Read-only and
+        // viewer sessions still record sensitive_block ids: those ids never
+        // become readable memory in this session, and the scheduler needs the
+        // symptom; every row carries ids/counts only, never a body.
+        // store.audit refuses to write in read-only mode, so gate first.
+        const writable = !this.deps.config.readOnly && !committedView(this.deps.store).active;
+        for (const row of layoutAuditRows(layout, {ts: now, reason, extraIssues: health})) {
+            if (!writable) break;
+            try { await this.deps.store.audit(row); } catch { /* audit is best effort */ }
+        }
+        const diagnostics = layout.issues.length ? {issues: layout.issues} : {};
         if (!layout.hasContent) {
-            return { text: "", ruleBytes:0, ruleCandidates:layout.ruleCandidates, warnings: layout.warnings, earliestValidTo: layout.earliestValidTo, reason, snapshotAt: now, ids: [], tokensEstimate: 0 };
+            return { text: "", ruleBytes:0, ruleCandidates:layout.ruleCandidates, warnings: layout.warnings, earliestValidTo: layout.earliestValidTo, reason, snapshotAt: now, ids: [], tokensEstimate: 0, ...diagnostics };
         }
         const text = renderContextText(layout.sections, contextFooter(config.toolPrefix));
-        return { text, ruleBytes:layout.ruleBytes, ruleCandidates:layout.ruleCandidates, warnings: layout.warnings, earliestValidTo: layout.earliestValidTo, reason, snapshotAt: now, ids: layout.ids, tokensEstimate: layout.tokensEstimate };
+        return { text, ruleBytes:layout.ruleBytes, ruleCandidates:layout.ruleCandidates, warnings: layout.warnings, earliestValidTo: layout.earliestValidTo, reason, snapshotAt: now, ids: layout.ids, tokensEstimate: layout.tokensEstimate, ...diagnostics };
     }
 }
 export const CONTEXT_HEADER = "## HarnMem memory (cross-harness; stable snapshot)";
@@ -606,18 +498,27 @@ export function layoutHotContext(docs, digests, options) {
     const legacy = options.legacyPinnedCap ?? (options.maxPinnedRule == null && options.maxPinnedProfile == null ? options.maxPinned : undefined);
     const caps = [Math.max(3, options.maxPinnedRule ?? 10), Math.max(3, options.maxPinnedProfile ?? 8)];
     const names = ['规矩','画像'];
+    const budgetCaps = hotBudgetCaps(budgetTokens);
+    // Structured layout issues, flushed to audit rows after allocation. Public
+    // `warnings` strings stay as they were; these carry (code, id, scope).
+    const issues = [];
+    const note = (code, id, extra) => issues.push({code, id, ...extra});
     const known = new Set(docs.map(d => d.id));
     const sensitive = new Set(docs.filter(d => d.sensitive === true || sensitiveText(d)).map(d => d.id));
     const blocked = new Set(), privacyWarnings = new Set(), seen = new Set();
+    // Structured counterparts of the privacy warnings (see hot-coverage.ts): ids
+    // only, no titles/bodies, so the audit row can never carry sensitive text.
+    const expiredDocs = [], missingSensitiveDocs = [];
     // Exclude by id before counting either pool (including duplicate index entries).
     const active = docs.filter(doc => {
         if (doc.status !== 'active') return false;
         if (sensitive.has(doc.id)) { blocked.add(doc.id); return false; }
         if (doc.validTo != null && doc.validTo <= now) {
             privacyWarnings.add('validTo_expired:' + doc.id);
+            expiredDocs.push({ id: doc.id, scope: doc.scope, validTo: doc.validTo });
             return false;
         }
-        if (doc.sensitive === undefined) privacyWarnings.add('sensitive_missing: ' + doc.id);
+        if (doc.sensitive === undefined) { privacyWarnings.add('sensitive_missing: ' + doc.id); missingSensitiveDocs.push({ id: doc.id, scope: doc.scope }); }
         // Keep the first eligible shard copy (local indexes precede shared).
         if (seen.has(doc.id)) return false;
         seen.add(doc.id);
@@ -674,6 +575,12 @@ export function layoutHotContext(docs, digests, options) {
         const admitted = new Set(selected[i]), dropped = group.filter(d=>!admitted.has(d.id));
         const overflow = Math.max(0,group.length-caps[i]), borrowed = Math.max(0,admitted.size-caps[i]);
         if (overflow || dropped.length) warnings.push(names[i]+'池超额 '+overflow+'，借入 '+borrowed+'，仍有 '+dropped.length+' 条未进块'+(dropped.length?'（配额、总条数或字节/token预算）：'+dropped.map(d=>d.id).join('、'):''));
+        // Pinned overflow is a pool-level symptom: one target per pool, so the
+        // scheduler's 24h key debounce cannot be flooded by 40 pinned ids.
+        const poolKey = i===0 ? 'rule' : 'profile';
+        if (pinTotal > caps[0]+caps[1]) note('pinned_overflow', 'pinned', {pinned:pinTotal, cap:caps[0]+caps[1]});
+        if (overflow) note('pinned_overflow', poolKey, {pool:poolKey, pinned:pinTotal, overflow, cap:caps[i]});
+        for (const d of dropped) note('oversize', d.id, {pool:poolKey, cap:caps[i]});
     }
     const score = d => 0.62*(d.importance/10) + 0.23*d.confidence + 0.15*Math.pow(decayPerHour,Math.max(0,(now-(d.updated || d.created))/HOUR));
     const ordinary = active.filter(d=>!d.pinned).sort((a,b)=>score(b)-score(a) || tie(a,b));
@@ -685,20 +592,24 @@ export function layoutHotContext(docs, digests, options) {
         if(poolOf(d)==='rule') add(0,ordinaryRules[rulePos++]); else add(2,d); // Skip oversized lines; a shorter, lower-ranked candidate may still fit.
     }
     for (const d of digests) {
-        const sources = d.sources;
+        const sources = d.sources, digestName = d.name ?? '(unnamed)';
         if (!Array.isArray(sources) || !sources.length || sources.some(id => typeof id !== 'string' || !known.has(id) || sensitive.has(id))) {
-            privacyWarnings.add('digest_block: ' + (d.name ?? '(unnamed)'));
+            privacyWarnings.add('digest_block: ' + digestName);
+            note('digest_block', digestName, {sources:Array.isArray(sources) ? sources.length : 0});
             if (Array.isArray(sources)) for (const id of sources) if (sensitive.has(id)) blocked.add(id);
             continue;
         }
         if (sources.some(id => !eligible.has(id))) {
-            privacyWarnings.add('digest_stale: ' + (d.name ?? '(unnamed)'));
+            privacyWarnings.add('digest_stale: ' + digestName);
+            note('digest_stale', digestName, {sources:sources.length});
             continue;
         }
         addLine(2,'- '+d.title+': '+extractSnippet(d.body,160));
     }
     const blockedIds = [...blocked].sort();
-    for (const id of blockedIds) privacyWarnings.add('sensitive_block: ' + id);
+    for (const id of blockedIds) { privacyWarnings.add('sensitive_block: ' + id); note('sensitive', id); }
+    for (const doc of expiredDocs) note('validTo_expired', doc.id, {scope:doc.scope, validTo:doc.validTo});
+    for (const doc of missingSensitiveDocs) note('sensitive_missing', doc.id, {scope:doc.scope});
     warnings.push(...[...privacyWarnings].sort());
     const hasContent = lines.some(group=>group.length);
     const out = hasContent ? sections() : [];
@@ -706,7 +617,11 @@ export function layoutHotContext(docs, digests, options) {
     const ruleCandidates = rankedRules.filter(d=>!resident.has(d.id) && d.triggers?.length)
         .map(d=>({id:d.id,triggers:d.triggers,line:row(d)}));
     const segmentById=Object.fromEntries(selected.flatMap((group,i)=>group.map(id=>[id,names[i]??'其余'])));
-    return {segmentById,ruleBytes:hasContent ? ruleBytes : 0, ruleCandidates, earliestValidTo, sections:out, ids:selected.flat(), warnings, blockedIds, hasContent, tokensEstimate:hasContent ? estimateTokens(renderContextText(out,footer)) : 0};
+    const tokensEstimate = hasContent ? estimateTokens(renderContextText(out,footer)) : 0;
+    // Budget overrun only: sitting at/near the cap is normal fill, never a symptom.
+    if (bytes > budgetCaps.byteBudget || tokens > budgetCaps.tokenBudget) note('hot_budget', 'hot', {bytes, byteBudget:budgetCaps.byteBudget, tokens, tokenBudget:budgetCaps.tokenBudget});
+    return {segmentById,ruleBytes:hasContent ? ruleBytes : 0, ruleCandidates, earliestValidTo, sections:out, ids:selected.flat(), warnings, blockedIds, hasContent, tokensEstimate,
+        issues, eligibleIds:[...eligible], budget:{tokenBudget:budgetCaps.tokenBudget, byteBudget:budgetCaps.byteBudget}};
 }
 /** Render the exact injected block around a hot-index layout. */
 export function renderContextText(sections, footer = CONTEXT_FOOTER) {

@@ -10,9 +10,9 @@
  * - `session/disposed` / `context.effect` cleanup → close everything
  */
 import { createLogger, logFilePath } from './log.js';
-import { recoverDigestRefs } from "./archive.js";
+import { extractionSource } from './extraction-source.js';
+import { checkpointEnd } from './checkpoint-bridge.js';
 import { observeEvent, endObservations } from './shadow-session.js';
-import { dream } from "./dream.js";
 import * as localCore from "@harnmem/core";
 import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
@@ -167,6 +167,8 @@ export class SessionManager {
             agent,
             sessionId,
             cwd,
+            get projectId() {return this.engine?.project?.id ?? agent.session.projectId ?? agent.session.header?.projectId;},
+            get sensitive() {return agent.session.sensitive===true || agent.session.header?.sensitive===true;},
             readOnly,
             settings: this.settings,
             log,
@@ -211,12 +213,10 @@ export class SessionManager {
             const empty = { text: "", reason, snapshotAt: Date.now(), ids: [], tokensEstimate: 0 };
             state.snapshot.prime(empty, reason);
         }
-        // Rehydrate the digest from the persisted journal: DSH resumes a session in
-        // a new process without replaying old events, so a process-local digest
-        // would never reach the extraction gates at the next quit (N2).
+        // Resume from the authorized raw/DSH selection, not the legacy text journal.
         if (!readOnly) {
             try {
-                const history = await engine.readSessionJournal(sessionId);
+                const history = await this.readExtraction(state);
                 if (history.length > 0) {
                     state.digest.seed(history);
                     state.log.debug("digest.hydrated", {
@@ -240,6 +240,10 @@ export class SessionManager {
         // audit dedupe keeps that idempotent across processes.
         this.scheduleCatchUp(state);
         return state;
+    }
+    async readExtraction(state) {
+        state.transcriptSource=null;state.extractionFrame=null;
+        return state.engine.readSessionJournal(state.sessionId, extractionSource(state));
     }
     /** Start a background catch-up when a hydrated journal is worth extracting. */
     scheduleCatchUp(state) {
@@ -329,11 +333,12 @@ export class SessionManager {
             // No outer race: core's deadline is the single owner. An outer window
             // would cut the call before core's measured failure — and before its
             // writes/audit — leaving a "timeout" with no provider/model/cost.
-            const result = await engine.sessionEnd({
+            const messages=await this.readExtraction(state);
+            if(!messages.length || state.sensitive || state.extractionDenied)return;
+            const result = await checkpointEnd(state,{
                 sessionId: state.sessionId,
                 cwd: state.cwd,
-                messages: state.digest.snapshot(),
-                prepareExtraction: messages => this.prepareExtraction(state, messages),
+                messages,
                 reason: "resume_catchup",
             });
             this.logExtraction(state, "extract.catchup", result, {
@@ -356,16 +361,6 @@ export class SessionManager {
                 errorCode: err?.code ?? null,
                 error: errorMessage(err),
             });
-        }
-    }
-    async prepareExtraction(state, messages) {
-        try {
-            return await recoverDigestRefs(state.sessionId, messages);
-        }
-        catch (err) {
-            if (err?.code !== 'ENOENT')
-                state.log.warn("extract.archiveReadFailed", { sessionId: state.sessionId, error: errorMessage(err) });
-            return messages;
         }
     }
     /** Open (or reuse) the core engine for a state. Concurrent callers share one open. */
@@ -458,6 +453,9 @@ export class SessionManager {
     }
     /** `session/event` — digest accumulation plus compaction-driven rebuild. */
     onSessionEvent(state, event) {
+        if(state.sensitive)state.extractionDenied=true;
+        if(state.extractionDenied)return;
+        if(Number.isSafeInteger(event?.seq))state.transcriptLastSeq=Math.max(state.transcriptLastSeq??-1,event.seq);
         observeEvent(state,event);
         const item = digestFromEvent(event);
         if (item)
@@ -490,10 +488,15 @@ export class SessionManager {
         }
     }
     /** Called after the model wrote a memory; keeps the injected snapshot fresh. */
-    async afterModelWrite(state) {
+    async afterModelWrite(state, input) {
         state.modelWrites += 1;
         // Keep the core engine cache and the adapter snapshot dirty together.
-        state.engine?.noteModelWrite?.();
+        const covered = state.digest.snapshot().filter(m => input.evidenceRefs.some(r => r.verified && r.session === state.sessionId && r.seq === m.seq) && input.content.includes(m.text.trim()));
+        state.engine?.noteModelWrite?.(covered);
+        await this.refreshAfterMutation(state);
+    }
+    async refreshAfterMutation(state) {
+        state.engine?.invalidateContext?.();
         state.snapshot.markDirty("memory_write");
         await state.snapshot.ensureFresh("memory_write", this.settings.llmTimeoutMs);
     }
@@ -533,34 +536,12 @@ export class SessionManager {
         }
         if (engine) {
             const disposeStartedAt = Date.now();
-            try { await endObservations(state,engine,reason); }
-            catch(err){state.log.warn('shadow.endFailed',{error:errorMessage(err)});}
             try {
-                // The digest only holds this process's events. When it falls short of
-                // the extraction gate, substitute the persisted journal: a restarted
-                // desktop session is exactly the normal trial case, and its old prompts
-                // must not be lost to a process boundary (N2 quit path).
-                let messages = state.digest.snapshot();
-                if (messages.filter((message) => message.role === "user").length < state.settings.minUserMessages) {
-                    try {
-                        const history = await engine.readSessionJournal(state.sessionId);
-                        const users = history.filter((message) => message.role === "user").length;
-                        if (users > messages.filter((message) => message.role === "user").length) {
-                            messages = history;
-                            state.log.debug("session.endHydrated", {
-                                sessionId: state.sessionId,
-                                messages: history.length,
-                                userMessages: users,
-                            });
-                        }
-                    }
-                    catch (err) {
-                        state.log.warn("session.endHydrateFailed", {
-                            sessionId: state.sessionId,
-                            error: errorMessage(err),
-                        });
-                    }
-                }
+                const messages=await this.readExtraction(state);
+                if(!messages.length || state.sensitive || state.extractionDenied)throw Error('no authorized extraction transcript');
+                try { await endObservations(state,engine,reason); }
+                catch(err){state.log.warn('shadow.endFailed',{error:errorMessage(err)});}
+                if(state.sensitive || state.extractionDenied)throw Error('no authorized extraction transcript');
                 const digest = {
                     digestEntries: messages.length,
                     userMessages: messages.filter((message) => message.role === "user").length,
@@ -569,19 +550,13 @@ export class SessionManager {
                 // it also owns the writes/audit that follow the model call, so cutting
                 // it from here would close the engine mid-write and drop the measured
                 // failure. Core always settles (its request has an AbortSignal).
-                const result = await engine.sessionEnd({
+                const result = await checkpointEnd(state,{
                     sessionId: state.sessionId,
                     cwd: state.cwd,
                     messages,
-                    prepareExtraction: messages => this.prepareExtraction(state, messages),
                     reason,
                 });
-                if (!state.readOnly && engine.config.governance?.autoDream === true) {
-                    try {
-                        const { candidates, skipped } = await dream(engine, {}, state.sessionId);
-                        state.log.info('dream.end', { sessionId: state.sessionId, count: candidates.length, skipped: skipped.length });
-                    } catch (err) { state.log.warn('dream.endFailed', { error: errorMessage(err) }); }
-                }
+                // Background dream scheduling is independent of session teardown.
                 // info (not debug): extraction outcomes must survive `log: "errors"`
                 // and the default host sink levels — this line is the runbook's proof.
                 // logExtraction raises truncation/failure to warn and fills in the

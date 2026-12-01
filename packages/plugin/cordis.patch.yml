@@ -1,3 +1,21 @@
+# Pin for the A mechanical lane (dream-mechanical-a, version 1).
+#
+# The frozen review requires the A rule set to be independent AND its hash to
+# match this final patch. These digests are the copied values the reviewer
+# checks; the live binding is enforced in dist/dream-mechanical-pin.js, which
+# refuses to run when any of them drifts (see dist/dream-mechanical-rules.js:
+# one read, one hash, one execution of the same bytes, so there is no
+# verify-then-load window).
+#
+# They are kept as comments on purpose: the host schema does not carry these
+# keys, and a config key the host silently drops would look like enforcement
+# without being enforcement. tests/validator.test.mjs asserts that these three
+# lines appear verbatim here and equal the pin.
+#
+#   validator sha256  5bb9e092bb432f1f7d440bff31fccfcf805541917bf565457fedec6068f01725
+#   rules sha256      1e36f24fc917252026b2f612c6dfd602912eb9e3e6d9afc0abea504363dde430
+#   config digest     fbb75a61ac5aeac703838ca3302b87cbc183d20d9052aa613b6f54d3314d45c7
+
 # Bundle layer for dsh-harnmem.
 #
 # The `name` of an insert row must be the npm package name (the host loads the

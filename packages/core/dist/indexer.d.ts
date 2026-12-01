@@ -6,6 +6,8 @@
 import type { HarnMemConfig, MemoryRecord } from "./types.js";
 import { type Bm25Params } from "./text.js";
 import type { ShardRef, Store } from "./store.js";
+import type { LexicalProfile } from './lexical-source.js';
+import type { BeforePublish } from './migration-store.js';
 export interface DocMeta {
     triggers?:string[];
     id: string;
@@ -19,6 +21,7 @@ export interface DocMeta {
     tags: string[];
     entities: string[];
     status: string;
+    supersededBy?: string;
     importance: number;
     confidence: number;
     pool?: 'rule' | 'profile'; // missing in legacy indexes
@@ -36,7 +39,8 @@ export interface DocMeta {
     ttlDays: number;
 }
 export interface ShardIndexJson {
-    version: 2;
+    version: 3;
+    lexicalProfile: LexicalProfile<'authored_note'>;
     name: string;
     seq: number;
     builtAt: number;
@@ -48,6 +52,7 @@ export interface ShardIndexJson {
     postings: Record<string, [number, number][]>;
 }
 export declare class ShardIndex {
+    readonly lexicalProfile: LexicalProfile<'authored_note'>;
     readonly name: string;
     readonly seq: number;
     readonly docs: DocMeta[];
@@ -106,7 +111,8 @@ export declare class IndexManager {
     /** Force rebuild of a shard (writes new index + manifest entry). */
     rebuild(shard: ShardRef): Promise<ShardIndex>;
     rebuildAll(): Promise<ShardIndex[]>;
-    private saveManifest;
+    /** Internal, per-instance test hook. Called after staging, before validation and pointer rename. */
+    beforePublish?: BeforePublish;
     get size(): number;
 }
 export declare function shardKeyOf(shard: ShardRef): string;

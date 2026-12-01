@@ -15,9 +15,10 @@ import { promises as fs } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { parseFrontmatter, recordFromFrontmatter, recordFileName, serializeRecord } from "./frontmatter.js";
 import { atomicWriteFile, ensureDir, normalizeNewlines, pathExists, readJson, readTextIfExists, writeJson } from "./util.js";
-import { parseIndexCache, committedView } from './committed-view.js';
-import { encodeVerifiedIndex, readVerifiedIndex, validIndexPayload } from './index-verification.js';
+import { committedView } from './committed-view.js';
+import { cacheFiles, objectFile, readObject, readSnapshot } from './migration-store.js';
 import { exclusive } from './home-lock.js';
+import {redactFields} from './record-policy.js';
 import { sha256Hex } from './util.js';
 export class Store {
     home;
@@ -295,10 +296,9 @@ export class Store {
         state.seq = max+1;
         if (shardName) state.shards[shardName] = (state.shards[shardName] ?? 0)+1;
         await writeJson(this.path('state','seq.json'),state);
-        if (!(await import('./generation.js')).inGeneration()) {
-            const shards = await this.manifestEntries(shardName);
-            await this.writeManifest(state.seq,shards);
-        }
+        // A lexical manifest describes the last complete derived generation,
+        // never the counts/seq of Markdown that has not yet been indexed.
+        // The next writable IndexManager.get reconciles it under this same lock.
         return state.seq;
     }
     async audit(entry) {
@@ -307,6 +307,7 @@ export class Store {
     }
     async _audit(entry) {
         if(this.readOnly) throw Error('HarnMem is read-only');
+        entry = redactFields(entry);
         const seq = await this.getSeq();
         const line = JSON.stringify({ ...entry, seq });
         await ensureDir(this.stateDir);
@@ -398,11 +399,12 @@ export class Store {
         const fresh = [];
         for (const m of input.messages) {
             const ts = m.ts ?? Date.now();
-            const key = journalKey(ts, m.role, m.text, m.seq);
+            const safeText = redactFields(m.text);
+            const key = journalKey(ts, m.role, safeText, m.seq);
             if (seen.has(key))
                 continue;
             seen.add(key);
-            fresh.push(JSON.stringify({ ts, seq: m.seq, role: m.role, text: m.text.slice(0, 4096), cwd: input.cwd }));
+            fresh.push(JSON.stringify(redactFields({ ts, seq: m.seq, role: m.role, text: safeText.slice(0, 4096), cwd: input.cwd })));
         }
         if (fresh.length === 0)
             return;
@@ -416,7 +418,14 @@ export class Store {
      * an adapter that only kept a process-local digest would always hit the
      * `too_few_messages` gate at the next quit. Adapters use this to rehydrate.
      */
-    async readSessionTranscript(harness, sessionId) {
+    async readSessionTranscript(harness, sessionId, source) {
+        if (harness === 'dsh') {
+            // A missing archive is not permission to read the old text journal.
+            if (!source || source.sessionId !== sessionId) return [];
+            const raw = await source.readRaw();
+            // null alone means authorized, but incomplete/absent. [] is final.
+            return raw === null ? await source.readDsh() : raw;
+        }
         const root = this.path("sessions");
         let dates = [];
         try {
@@ -499,53 +508,29 @@ export class Store {
         out.sort((a, b) => a.name.localeCompare(b.name));
         return out;
     }
-    /** Load/save per-shard search index JSON. */
+    /** Read actual .12 cache paths from one sealed, committed manifest. */
+    lexicalCacheFiles() { return cacheFiles(this); }
     indexCacheFile(name) {
-        return this.path("index", `${sanitizeFilePart(name)}.json`);
+        const entry = readSnapshot(this)?.shards.find(e => e.name === name);
+        // Legacy path is a diagnostic hint only. No writer targets this fallback.
+        return entry ? objectFile(this,entry.hash) : this.path('index',sanitizeFilePart(name)+'.json');
     }
     async loadIndex(name, sourceKey) {
-        const file = this.indexCacheFile(name);
-        if (sourceKey !== undefined) return readVerifiedIndex(file, sourceKey);
-        const text = committedView(this).optional(file);
-        const raw = parseIndexCache(text);
-        return validIndexPayload(text, raw) ? raw : null;
+        const entry = readSnapshot(this)?.shards.find(e => e.name === name);
+        return entry && (sourceKey === undefined || sourceKey === entry.sourceKey) ? readObject(this,entry) : null;
     }
+    async readManifest() { return readSnapshot(this); }
+    // Legacy direct cache writers cannot commit one shard or merely assert
+    // counts. Satisfy repair requests by rebuilding from the real Markdown.
     async saveIndex(name, value, sourceKey) {
         if(this.readOnly) throw Error('HarnMem is read-only');
-        return this.exclusive(() => this._saveIndex(name, value, sourceKey));
-    }
-    async _saveIndex(name, value, sourceKey) {
-        if(this.readOnly) throw Error('HarnMem is read-only');
-        const file = this.indexCacheFile(name);
-        if (sourceKey !== undefined) await atomicWriteFile(file, encodeVerifiedIndex(value, sourceKey));
-        else await atomicWriteFile(file, JSON.stringify(value) + '\n');
-    }
-    async readManifest() {
-        return parseIndexCache(committedView(this).optional(this.path("index", "manifest.json")));
-    }
-    // Keep declarations for untouched shards. Enumerate names only for the changed
-    // shard or when upgrading a legacy entry without a count. Index repair supplies
-    // its exact parsed count; an unrelated malformed file cannot block that repair.
-    async manifestEntries(changedName, parsedCount) {
-        const old = await this.readManifest();
-        const counts = new Map((Array.isArray(old?.shards) ? old.shards : []).map(s => [s.name, s.docs]));
-        const entries = [];
-        for (const shard of await this.listShards()) {
-            let docs = shard.name === changedName ? parsedCount : counts.get(shard.name);
-            if (!Number.isSafeInteger(docs) || docs < 0) {
-                docs = committedView(this).names(this.shardDir(shard)).filter(n => n.endsWith('.md') && n !== 'MEMORY.md').length;
-            }
-            entries.push({name: shard.name, scope: shard.scope, docs});
-        }
-        return entries;
+        if (!this.repairLexicalCache) throw Error('index writes require an attached IndexManager');
+        return this.repairLexicalCache(name);
     }
     async writeManifest(seq, shards) {
         if(this.readOnly) throw Error('HarnMem is read-only');
-        return this.exclusive(() => this._writeManifest(seq, shards));
-    }
-    async _writeManifest(seq, shards) {
-        if(this.readOnly) throw Error('HarnMem is read-only');
-        await writeJson(this.path("index", "manifest.json"), { version: 1, seq, builtAt: Date.now(), shards });
+        if (!this.repairLexicalCache) throw Error('index writes require an attached IndexManager');
+        return this.repairLexicalCache();
     }
     /** Rebuild human-readable MEMORY.md for a shard from its files. */
     async rebuildIndexFile(shard) {

@@ -1,40 +1,52 @@
 # dsh-yn-harnmem
 
-基于 [ys118/harnmem](https://github.com/ys118/harnmem)（MIT）的个人改版，面向 DeepSeek Harness（DSH）桌面版使用。当前版本 **0.4.54**。
+这是基于[上游 HarnMem](https://github.com/ys118/harnmem) 改的 DeepSeek Harness（DSH）桌面记忆插件。它把值得跨会话保留的事写成笔记；需要核对时，可以从笔记追到当时的对话。
 
-包名沿用上游：`@harnmem/core` 与 `dsh-harnmem`，工具名 `harnmem_*`，数据目录 `~/.harnmem`。实际只在 DSH 桌面版 + Node 24 上验证过；从上游 0.4.x 切换前请先备份 `~/.harnmem`，不承诺升级或降级无损。
+## 安装
 
-## 目录
+本文按已装好 **plugin `0.4.55-r2r3.13b` + core `0.4.55-r2r3.13`** 的配置说明，`sourceBridge` 保持关闭，使用常规记忆工具。
 
-```
-packages/core     @harnmem/core 0.4.54（编译产物 dist/）
-packages/plugin   dsh-harnmem 0.4.54（DSH 插件，含 cordis.patch.yml）
-LICENSE           上游 MIT 许可，原版权行保留
-```
+只在符合以下依赖范围的 Windows 桌面版 DSH 上实测过：插件列出的 `@deepseek-ai/dsh-*` 宿主包要求 `>=0.1.5-rc.2 <0.3.0`，`@deepseek-ai/cordis` 要求 `>=4.0.2 <5.0.0`。Linux 和 macOS 有非 Windows 代码分支，但没有实测。
 
-本仓库基于两份 0.4.54 发布归档，移除了其中的备份文件，只提供预编译产物（dist）。不含 TypeScript 构建源、测试、外置 prompts/data，也不含任何评测数据或个人记忆库，因此不支持从本仓库重新构建。
+**用本地 tgz 安装。** 先取得本节指定版本的两个发布 tgz，不能用仓库源码压缩包代替。以下适用于由 pnpm 管理、采用 `nodeLinker: hoisted` 的已有桌面 profile（如 `~/.dsh/profiles/<名字>`），不用 npm。实测的是隔离副本上的脚本安装和回退；下面的手工步骤按相同的依赖关系整理，未逐条实机验证。
 
-## 相对上游 0.4.5 / 0.4.4 的主要改动
+1. **停机、备份。** 完全退出 DSH，等正在操作该 profile 的 pnpm 进程结束。把整个 `<profile>`（含隐藏文件与 `node_modules`）和 `~/.harnmem` 备份到别处；改过目录的，备份实际记忆库和原文区。下面都在目标 `<profile>` 中操作，使用该 profile 原有版本的 pnpm。
+2. **先装 core。** 在 profile 下建 `harnmem-pkgs/`，放入配套的两个 tgz，并保留它们。在 `pnpm-workspace.yaml` 的现有 `overrides` 下设置 `'@harnmem/core': 'file:./harnmem-pkgs/harnmem-core-0.4.55-r2r3.13.tgz'`（没有该段就添加，其他项保留）。运行 `pnpm add -w --offline --ignore-scripts ./harnmem-pkgs/harnmem-core-0.4.55-r2r3.13.tgz`。离线安装要求其他依赖已在 pnpm 缓存里；报缺包就先停下，不要重启半装好的 profile。
+3. **再装 plugin。** 在 `<profile>/package.json` 的 `dependencies` 中把 `dsh-harnmem` 设为 `file:./harnmem-pkgs/dsh-harnmem-0.4.55-r2r3.13b.tgz`。若上一步是首次把 core 加为直接依赖，现在只删这条临时记录，保留 workspace 的 core 覆盖项；插件会依赖它。在同一文件的 `dsh.profile.bundles` 数组中加入 `"dsh-harnmem"`，已有则不重复。运行 `pnpm install --offline --ignore-scripts --no-frozen-lockfile`。让 pnpm 更新 `pnpm-lock.yaml` 和安装目录中的锁，不手改；核对锁中 plugin 的依赖指向上述 core tgz。插件自带的 `dsh.bundle.patch` 会让宿主加载包内的 `cordis.patch.yml`，不要覆盖 profile 自己的同名文件。
+4. **重启、验收。** 先核对 `<profile>/node_modules/@harnmem/core/package.json` 和 `<profile>/node_modules/dsh-harnmem/package.json` 的 `version` 与本节开头一致；再重启 DSH，在调试日志中确认 `plugin.ready`，并查看 `harnmem_search` 是否可用。就绪日志本身不含版本号。
+5. **回退。** 完全退出 DSH，把当前 profile 移到一旁，恢复升级前的整个 profile，再重启核对旧版本。只回退插件不必覆盖记忆库；若还要撤销数据变更，先另存升级后新增的数据，再恢复相应的记忆库或原文区备份。
 
-- **双池热层**：规矩池与画像池分开封顶，写入闸门在放不下时降级并如实告知，不静默挤掉旧条目。
-- **证据锚点**：写入要求 `evidenceRefs`（会话与事件序号），或显式声明 `anchorException`；`harnmem_audit` 可对照原文核查。
-- **别名落盘**：记录可带用户自然问法别名，参与检索。
-- **做梦 / 整理 / 退场**：`harnmem_dream` 列候选与回执；`harnmem_consolidate` 可预览或刷新合成建议，手动提交已停用；`harnmem_retire` 归档或以新记录取代旧记录；`harnmem_restore` 从回收站恢复。
-- **共享层**：`shared` 作用域跨工作区可见。
-- **并发与只读**：home 锁、提交视图隔离、子代理只读。
-- **检索**：拒答判定后若仍有候选，返回候选并标记 `lowConfidence`（0.4.53）。对带对话轮次标记（User:/Assistant:）的记录，问到个人事实时折叠助手长回复，折叠输出最多 4400 字符，放不下时按旧版格式返回；开关 `searchFold`，关闭后在已验证的 611 条用例上与 0.4.53 输出逐字节一致（0.4.54）。
-- 工具从上游 5 个扩展为 10 个：write / search / read / forget / status / restore / retire / dream / audit / consolidate。
+要改存储位置，用 `HARNMEM_HOME` 指定记忆库、`HARNMEM_RAW_ROOT` 指定原文区；回读 DSH 会话原档时从 `DSH_HOME` 下查找。做梦的计划时间默认是本地时间 `23:00`，可用 `governance.dreamTime` 调整。只有装了 `dsh-chatroom` 并生成互联账本，才有互联活动统计；没有账本时跳过这项统计，其他记忆功能照常使用。
 
-记忆文件按是否带证据写 schema 1 或 schema 2，启动时不会整库重写。
+## 功能
 
-## 安装（DSH 桌面版 profile）
+- 目标：留下可核对的笔记｜目前做到：用 `harnmem_write` 写入、`harnmem_search` 按词和别名检索、`harnmem_read` 读全文，但不代表排在最前的就是正确答案。
+- 目标：查回当时说了什么｜目前做到：`harnmem_read` 按证据坐标先查独立原文区，缺档或缺失对应事件时才按权限回退到 DSH 原档，但不代表一次拒绝访问能靠换来源绕过。
+- 目标：给原文去噪而不截掉工具结果｜目前做到：保留按规则脱敏后的完整 PTC 工具结果，冻结副本的磁盘文件总量减少 **25.86%**；保真抽查中，恢复的 **4,924/4,924** 份结果与原件按同一规则脱敏后的文本一致，恢复档也能被宿主加载，但不代表保留了脱敏前的字节。
+- 目标：接着旧会话往下记｜目前做到：抽取先读原文区，恢复旧会话时按需补抽一次，能核对旧抽取进度就从那里接续、只处理新增内容，但不代表安装时会重扫全部历史。
+- 目标：少留重复笔记｜目前做到：做梦时列出记忆候选和处理回执，整理时可预览合成建议，但不代表预览就会合并旧笔记。
+- 目标：少暴露敏感内容｜目前做到：普通搜索默认隐藏敏感笔记的描述和正文，但不代表磁盘上的记忆已加密。
 
-1. 在本仓库目录分别打包：`npm pack ./packages/core`、`npm pack ./packages/plugin`。
-2. 在 profile 的 `package.json` 里把 `@harnmem/core`、`dsh-harnmem` 指向两个 tgz（`file:` 路径），并在 `pnpm-workspace.yaml` 的 overrides 中同样覆盖 `@harnmem/core`。
-3. `pnpm install`，然后修改 profile 的 `cordis.patch.yml` 内容触发热重载（只改 mtime 不会重新加载）。
+## 评测结果
 
-插件包必须带 `cordis.patch.yml`，否则 DSH 不会加载该插件。注意该文件默认开启每天 23:00 的定时做梦，并会向活跃会话追加提醒；不需要可在 profile 的 `cordis.patch.yml` 里关掉 `governance.dreamSchedule`。
+**检索和同口径的强 BM25 基本打平，没有超过。** 新排序在冻结的 **13/13** 项比较中达标；达标允许小幅差异，不是每项命中数都相同。单列的中文 PerLTQA 上，前五项命中率比旧核心低约 **0.6 个百分点**，是观察项，不计入上述门槛。
 
-## 许可
+**端到端测的是最后的回答，不是检索命中率。** 下表来自较早的 `r2r3.10`，沿用评测的固定展示方式，不是当前装机版的重测成绩。
 
-MIT。原作者版权见 LICENSE（两个包目录内各有一份）；本改版的修改同样以 MIT 发布。
+| 题集 | 指标 | 结果（95% 置信区间） |
+|---|---|---:|
+| LongMemEval oracle 英文 | 回答准确率 | 78.8%（75.2%–82.2%） |
+| LongMemEval oracle 中文 | 回答准确率 | 81.6%（78.2%–85.0%） |
+| Ornn | 回答通过率 | 85.85%（83.3%–88.4%） |
+
+## 已知局限与下一步
+
+**主路径目前没有判定“库里没有”并据此拒答的能力。** 严格拒答策略 `tier1-gap` 只在显式启用的 `sourceBridge` 路径生效；本文配置没有启用它。搜索没有命中，只能说明这次没找到。
+
+下一步计划先做原文切块检索，让笔记没记全时还能找回相关对话；再试两步拒答，只在证据不足时扩大读取范围。模型重排和可选向量检索留到真实库评估后再决定是否采用，目前都不是默认功能。
+
+## 许可证
+
+沿用上游 [MIT 许可证](./LICENSE)，保留原版权行：
+
+> Copyright (c) 2026 HarnMem contributors

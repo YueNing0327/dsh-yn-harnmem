@@ -9,6 +9,5 @@ export declare class Consolidator {
     private now;
     run(opts?: ConsolidateOptions): Promise<ConsolidationReport>;
     private findDuplicates;
-    private writeDigests;
 }
 //# sourceMappingURL=consolidate.d.ts.map

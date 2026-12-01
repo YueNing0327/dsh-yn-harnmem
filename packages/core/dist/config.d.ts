@@ -7,6 +7,7 @@ type FullWrite = WriteConfig;
 type FullGovernance = GovernanceConfig & Required<Pick<GovernanceConfig, "autoArchive" | "autoTrash">>;
 type FullExtractLlm = ExtractLlmConfig;
 export declare const ABSTAIN_LEX_DEFAULT: 0.83;
+export declare const LEXICAL_PROFILES: { readonly [S in import('./lexical-source.js').LexicalSourceType]: import('./lexical-source.js').LexicalProfile<S> };
 export declare const DEFAULT_RETRIEVAL: FullRetrieval;
 export declare const DEFAULT_WRITE: FullWrite;
 export declare const DEFAULT_GOVERNANCE: FullGovernance;

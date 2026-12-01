@@ -1,6 +1,7 @@
 {
   "name": "dsh-harnmem",
-  "version": "0.4.54",
+  "version": "0.4.55-r2r3.13b",
+  "private": true,
   "description": "DSH (DeepSeek Harness) plugin for HarnMem, the cross-harness agent memory: byte-stable hot-index injection, memory tools, session-end extraction, and a read-only memory browser panel. One shared store of plain, human-editable Markdown under ~/.harnmem — no server, no vector database.",
   "license": "MIT",
   "type": "module",
@@ -24,21 +25,24 @@
     "./client": {
       "default": "./dist/client.js"
     },
+    "./production-host": {
+      "types": "./dist/source-production-host.d.ts",
+      "default": "./dist/source-production-host.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
-    "dist/",
-    "logo.png",
-    "README.md",
-    "cordis.patch.yml",
-    "LICENSE"
+    "dist/*.js",
+    "dist/*.d.ts",
+    "LICENSE",
+    "cordis.patch.yml"
   ],
   "engines": {
     "node": ">=22.15"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.18.2",
-    "@harnmem/core": "0.4.54"
+    "@harnmem/core": "0.4.55-r2r3.13"
   },
   "devDependencies": {
     "@deepseek-ai/dsh-client-locale": "^0.1.5-rc.2",
@@ -102,15 +106,23 @@
       ]
     }
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/YueNing0327/dsh-yn-harnmem.git",
-    "directory": "packages/plugin"
+    "url": "git+https://github.com/ys118/harnmem.git",
+    "directory": "packages/dsh-harnmem"
   },
-  "homepage": "https://github.com/YueNing0327/dsh-yn-harnmem#readme",
+  "homepage": "https://github.com/ys118/harnmem/tree/master/packages/dsh-harnmem#readme",
   "bugs": {
-    "url": "https://github.com/YueNing0327/dsh-yn-harnmem/issues"
+    "url": "https://github.com/ys118/harnmem/issues"
   },
   "author": "HarnMem contributors",
-  "private": true
+  "scripts": {
+    "build": "tsc -p tsconfig.json && tsdown -c tsdown.config.ts",
+    "build:client": "tsdown -c tsdown.config.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/*.test.mjs"
+  }
 }

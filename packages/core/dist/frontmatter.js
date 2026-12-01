@@ -1,7 +1,7 @@
 import { poolOf } from './pool.js';
 import { validException, evidenceRefs, aliasesOf } from "./metadata.js";
 import { normalizeNewlines } from "./util.js";
-import {identity, validatedProof, sensitiveText} from './record-policy.js';
+import {identity, validatedProof, sensitiveText, redactFields} from './record-policy.js';
 const FIELD_ORDER = [
     'core_identity_v1',
     "schema",
@@ -265,6 +265,7 @@ export function validateExtra(extra, nested = false) {
     }
 }
 export function serializeRecord(record) {
+    record = redactFields(record);
     validateExtra(record.extra);
     const data = {
         schema: validatedProof(record) ? 2 : 1,
@@ -301,7 +302,7 @@ export function serializeRecord(record) {
         links: record.links,
         supersedes: record.supersedes,
         superseded_by: record.supersededBy,
-        sensitive: sensitiveText(record) || sensitiveText(validatedProof(record)) || record.sensitive || (record.sensitive === false ? false : undefined),
+        sensitive: record.sensitive,
         core_identity_v1: validatedProof(record) ?? undefined,
     };
     if (record.source?.migratedFrom)
@@ -441,6 +442,7 @@ export function recordFileName(id) {
 }
 /** Human-readable index line, e.g. `- [Title](mem_x.md) 📌 — description`. */
 export function indexLine(record) {
+    record = redactFields(record);
     const pin = record.pinned ? " 📌" : "";
     const type = record.type ? `[${record.type}] ` : "";
     const desc = record.description ? ` — ${record.description}` : "";

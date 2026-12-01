@@ -39,7 +39,6 @@ export declare class HarnMem {
     noteModelWrite(): void;
     invalidateContext(): void;
     private auditInjection;
-    logRuleTrigger(row:{hit:boolean;ids:string[];injectedBytes:number}):Promise<void>;
     pendingAliases(options?:{id?:string;alias?:string;hours?:number;apply?:boolean}):Promise<unknown>;
     reviewHot(options?:{id?:string;action?:'retire'|'set-validTo'|'rewrite-then-supersede';apply?:boolean;validTo?:number;title?:string;description?:string;content?:string}):Promise<unknown>;
     writeDream(input: WriteInput, receipt: string, aliasTarget?: string): Promise<string | null>;
@@ -77,7 +76,7 @@ export declare class HarnMem {
      * earlier events, so the digest would otherwise never reach the extraction
      * gates (N2 quit path).
      */
-    readSessionJournal(sessionId?: string): Promise<TranscriptMessage[]>;
+    readSessionJournal(sessionId?: string, source?: {sessionId: string; readRaw(): Promise<TranscriptMessage[] | null>; readDsh(): Promise<TranscriptMessage[]>}): Promise<TranscriptMessage[]>;
     /**
      * Public extraction entry point. Every attempt — including every skip — is
      * persisted to `state/audit.jsonl` as `kind: "extract"` (ROADMAP N13), so a

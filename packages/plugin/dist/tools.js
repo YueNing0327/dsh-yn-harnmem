@@ -9,7 +9,7 @@
  * (docs/research/dsh-write-silence-2026-10-23.md §2.1).
  */
 import { searchObservation, observeRead, observeWrite } from './shadow-session.js';
-import { validateRefs, auditMemory } from "./archive.js";
+import { validateRefs, auditMemory, evidenceReport } from "./archive.js";
 import { dream } from "./dream.js";
 import { errorMessage } from "./snapshot.js";
 import { selectFold, personalFact, cutSafe } from "./search-fold.js";
@@ -92,7 +92,7 @@ function renderLegacy(result, readTool = "harnmem_read", searchContentBudget = 0
             pool: hit.pool,
             scope: hit.scope,
             title: hit.title,
-            description: hit.description,
+            description: briefDescription(hit.description),
             ...(snippet ? { snippet } : {}),
             ...(hit.pinned ? { pinned: true } : {}),
             ...(hit.status !== "active" ? { status: hit.status } : {}),
@@ -107,6 +107,10 @@ function renderLegacy(result, readTool = "harnmem_read", searchContentBudget = 0
     return JSON.stringify(payload);
 }
 
+function briefDescription(text) {
+    if (!text || text.length <= 60) return text;
+    return cutSafe(text,59) + '…';
+}
 export function renderSearch(result, readTool = "harnmem_read", searchContentBudget = 0, searchFirstContentLimit = 8192, searchFold = true) {
     const limit = result.requestedLimit ?? result.results.length;
     const legacy = () => renderLegacy({...result, results: result.results.slice(0, limit)}, readTool, searchContentBudget, searchFirstContentLimit);
@@ -116,7 +120,7 @@ export function renderSearch(result, readTool = "harnmem_read", searchContentBud
     const base = {query: result.query, total: result.total, ...(result.lowConfidence ? {warning: "低置信：以下结果与查询相关度低，可能无关", lowConfidence: true} : {}), results: [], hint: `需要全文用 ${readTool}(id)`};
     const serialize = rows => JSON.stringify({...base, results: rows});
     const rowFor = (hit, snippet) => hit.sensitive && !('description' in hit) ? {id: hit.id, title: hit.title, sensitive: true} : {
-        ...(hit.sensitive ? {sensitive:true} : {}), id:hit.id, type:hit.type, pool:hit.pool, scope:hit.scope, title:hit.title, description:hit.description,
+        ...(hit.sensitive ? {sensitive:true} : {}), id:hit.id, type:hit.type, pool:hit.pool, scope:hit.scope, title:hit.title, description:briefDescription(hit.description),
         ...(snippet ? {snippet} : {}), ...(hit.pinned ? {pinned:true} : {}), ...(hit.status !== 'active' ? {status:hit.status} : {}),
         ...(hit.historical ? {historical:true} : {}), updated:formatTimestamp(hit.updated)
     };
@@ -201,6 +205,33 @@ function renderRecord(record, backlinks, historyCount, historical, readTool = "h
         lines.push(`history: ${historyCount} older version(s); call ${readTool}(id, include_history=true)`);
     return lines.join("\n");
 }
+/**
+ * Evidence block for harnmem_read: one line per stored coordinate plus any
+ * on-demand window requested for this call. Text arrives already clipped and
+ * already denied where the archive or project authority forbids it, so this
+ * renderer never re-reads a file and never widens what resolveEvidence granted.
+ */
+function renderEvidence(report, readTool, header) {
+    if (!report || !Array.isArray(report.refs) || !report.refs.length) return [];
+    const lines = ["", header ?? (report.memorySensitive
+        ? "evidence: location only (this memory is sensitive; texts are withheld)"
+        : "evidence: location only; call " + readTool + "(evidence_refs=[{session,seq}]) for the original text")];
+    for (const row of report.refs) {
+        const where = row.session + "#" + row.seq;
+        const flags = [row.source ?? "none"];
+        if (row.sensitive) flags.push("sensitive");
+        if (row.textDenied) flags.push("text:" + row.textDenied);
+        lines.push("- " + where + " " + row.status + " [" + flags.join(" ") + "]");
+        if (typeof row.text === "string" && row.text) lines.push("    " + row.text.replace(/\n/g, "\n    "));
+        else if (row.status === "located" && row.textDenied === null) lines.push("    (this event carries no message text)");
+        // Reasoning is the same material as the body: it appears only when the
+        // body appears, and it is labelled so a reader can tell it apart.
+        if (typeof row.reasoning === "string" && row.reasoning)
+            lines.push("    reasoning: " + row.reasoning.replace(/\n/g, "\n    "));
+    }
+    return lines;
+}
+
 function renderStatus(stats) {
     const t = stats.timings;
     const ms = value => value == null ? '—' : value + ' ms';
@@ -298,7 +329,7 @@ export async function registerTools(deps) {
         define({name:t('restore'),output:stringOutput,description:'Restore one local memory by ID.',parameters:{id:{type:'string',required:true}},
             async execute(args,exec){const {engine,state}=await engineFor(deps,exec);if(!engine)return unavailable(t('restore'));
                 if(state?.readOnly || engine.config?.readOnly)return 'read-only';
-                try {const result=await engine.restore(args.id); if(result.ok && state)await deps.sessions.afterModelWrite(state);return JSON.stringify(result);}
+                try {const result=await engine.restore(args.id); if(result.ok && state)await deps.sessions.refreshAfterMutation(state);return JSON.stringify(result);}
                 catch(err){return t('restore')+' failed: '+errorMessage(err);}}}),
         define({ name: t('consolidate'), output: stringOutput,
             description: 'Synthesize related active memories in one scope. Defaults to preview in this project. Set refresh=true to regenerate a cached preview. Manual submission is disabled.',
@@ -339,11 +370,16 @@ export async function registerTools(deps) {
             description: 'Compare one memory to its exact referenced archive events and two neighbors on each side; no semantic verdict.',
             parameters: {id: {type:'string', required:true}},
             async execute(args, exec) {
-                const {engine} = await engineFor(deps, exec);
-                if (!engine) return unavailable(t('audit'));
+                const {state, engine} = await engineFor(deps, exec);
+                if (!engine || !state) return unavailable(t('audit'));
                 try {
                     const result = await engine.read(args.id);
-                    return result ? JSON.stringify(await auditMemory(result.record)) : 'no memory ' + args.id;
+                    if (!result) return 'no memory ' + args.id;
+                    return JSON.stringify(await auditMemory(result.record, {
+                        projectId: state?.projectId ?? null,
+                        sessionId: state?.sessionId ?? null,
+                        sensitive: state?.sensitive === true,
+                    }));
                 } catch (err) { return t('audit') + ' failed: ' + errorMessage(err); }
             },
         }),
@@ -430,8 +466,8 @@ export async function registerTools(deps) {
                 try {
                     const result = await engine.write(input);
                     if(result.record) observeWrite(state,input,result.record);
-                    if (state)
-                        await deps.sessions.afterModelWrite(state);
+                    if (state && result.record && result.action !== 'SKIP')
+                        await deps.sessions.afterModelWrite(state, input);
                     const advice = result.suggestion;
                     const hint = advice ? '\nsuggestion ' + JSON.stringify(advice) + '\n' + (advice.kind === 'supersede'
                         ? '如果确认是修订，提交 ' + JSON.stringify({proposalId:result.id,supersedes:[advice.target]})
@@ -490,19 +526,42 @@ export async function registerTools(deps) {
         define({
             name: t("read"),
             output: stringOutput,
-            description: "Read one HarnMem memory in full by id, including backlinks and optionally older versions.",
+            description: "Read one HarnMem memory in full by id (backlinks, optionally older versions), or fetch original evidence text for {session,seq} coordinates alone. Coordinates resolve raw archive first, then the legacy DSH archive; they must belong to this session or this project, and a sensitive archive never returns text.",
             parameters: {
-                id: { type: "string", required: true },
+                id: { type: "string" },
                 as_of: { type: "string" },
                 include_history: { type: "boolean" },
+                evidence_refs: {
+                    type: "array",
+                    items: {
+                        type: "object",
+                        additionalProperties: false,
+                        properties: { session: { type: "string", required: true }, seq: { type: "integer", required: true } },
+                    },
+                    description: "Optional {session,seq} coordinates to fetch original message text (and any recorded reasoning) for (max 3). No memory id is needed when this is the only argument.",
+                },
             },
             async execute(args, exec) {
                 const { state, engine } = await engineFor(deps, exec);
                 if (!engine)
                     return unavailable(t("read"));
                 const id = asString(args["id"]);
-                if (!id)
-                    return `${t("read")}: id is required`;
+                const requestedRefs = Array.isArray(args["evidence_refs"]) ? args["evidence_refs"] : [];
+                // The caller's authority travels with the call: session first, project second.
+                const scope = { sessionId: state?.sessionId ?? null, projectId: state?.projectId ?? null, sensitive: state?.sensitive === true };
+                if (!id) {
+                    // Evidence-only read: no memory is opened, so no memory id is needed.
+                    if (!requestedRefs.length)
+                        return `${t("read")}: id or evidence_refs is required`;
+                    try {
+                        const report = await evidenceReport(null, scope, { verify: false, refs: requestedRefs });
+                        const header = "evidence: original text for the requested coordinates; authority is this session or this project";
+                        return [t("read") + ": no memory requested", ...renderEvidence(report, t("read"), header)].join(String.fromCharCode(10));
+                    }
+                    catch (err) {
+                        return `${t("read")} failed: ${errorMessage(err)}`;
+                    }
+                }
                 const asOf = asString(args["as_of"]);
                 const includeHistory = asBoolean(args["include_history"]) ?? false;
                 try {
@@ -514,7 +573,15 @@ export async function registerTools(deps) {
                     if (!result)
                         return `no memory ${id}`;
                     observeRead(state,id);
-                    return renderRecord(result.record, result.backlinks, result.history?.length ?? 0, Boolean(asOf), t("read"));
+                    const rendered = renderRecord(result.record, result.backlinks, result.history?.length ?? 0, Boolean(asOf), t("read"));
+                    let report = null;
+                    try {
+                        report = await evidenceReport(result.record, scope, { refs: requestedRefs });
+                    }
+                    catch (err) {
+                        deps.log.warn("tool.evidenceReportFailed", { error: errorMessage(err) });
+                    }
+                    return report ? [rendered, ...renderEvidence(report, t("read"))].join("\n") : rendered;
                 }
                 catch (err) {
                     return `${t("read")} failed: ${errorMessage(err)}`;
@@ -544,7 +611,7 @@ export async function registerTools(deps) {
                     if (!result.ok)
                         return `no memory ${id}`;
                     if (dryRun) return `preview: would trash ${id}`;
-                    if (state) await deps.sessions.afterModelWrite(state);
+                    if (state) await deps.sessions.refreshAfterMutation(state);
                     return `moved ${id} to recoverable trash`;
                 }
                 catch (err) {

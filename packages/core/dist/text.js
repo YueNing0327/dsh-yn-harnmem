@@ -160,26 +160,6 @@ export function extractSnippet(body, maxChars = 400) {
         return text;
     return `${text.slice(0, maxChars - 1)}…`;
 }
-/** Cos similarity between two token-count vectors (used by MMR). */
-export function cosineTokens(a, b) {
-    if (a.size === 0 || b.size === 0)
-        return 0;
-    let dot = 0;
-    let na = 0;
-    let nb = 0;
-    for (const [, v] of a)
-        na += v * v;
-    for (const [, v] of b)
-        nb += v * v;
-    const [small, big] = a.size <= b.size ? [a, b] : [b, a];
-    for (const [k, v] of small) {
-        const other = big.get(k);
-        if (other)
-            dot += v * other;
-    }
-    const denom = Math.sqrt(na) * Math.sqrt(nb);
-    return denom === 0 ? 0 : dot / denom;
-}
 const CJK_RUN = /^[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+$/;
 /**
  * Query token expansion via the built-in synonym table (zero LLM).

@@ -535,9 +535,10 @@ export class MemoryInspector {
     }
     async indexStatus(snapshots) {
         const dir = join(this.home, "index");
-        const manifestPath = join(dir, "manifest.json");
+        const selection = this.#store.lexicalCacheFiles();
+        const manifestPath = selection?.pointerFile ?? join(dir, "manifest.json");
         const view=committedView(this.#store);
-        const rawManifest = parseIndexCache(view.optional(manifestPath));
+        const rawManifest = selection ? selection.manifest : parseIndexCache(view.optional(manifestPath));
         let manifestBytes = 0;
         try {
             manifestBytes = Buffer.byteLength(view.text(manifestPath));
@@ -555,15 +556,17 @@ export class MemoryInspector {
             recordCounts.set(shardKey(snapshot.shard), snapshot.records.length);
         let indexFiles = [];
         try {
-            indexFiles = view.names(dir).filter((file) => file.endsWith(".json") && file !== "manifest.json").sort();
+            indexFiles = selection ? selection.files : view.names(dir)
+                .filter(name => !name.startsWith('.') && name.endsWith('.json') && name !== 'manifest.json')
+                .sort().map(name => ({name: basename(name, '.json'), file: join(dir,name)}));
         }
         catch {
             indexFiles = [];
         }
         const files = [];
         for (const file of indexFiles) {
-            const path = join(dir, file);
-            const shard = basename(file, ".json");
+            const path = file.file;
+            const shard = file.name;
             let bytes = 0;
             try {
                 bytes = Buffer.byteLength(view.text(path));

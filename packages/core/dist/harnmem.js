@@ -8,7 +8,7 @@ import { residencyStats } from './index-residency.js';
 import { freshness } from './freshness.js';
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
-import {literalFields, sensitiveText, writable, entryDisabled} from './record-policy.js';
+import {literalFields, redactFields, writable, entryDisabled} from './record-policy.js';
 import { poolOf, validatePool } from './pool.js';
 import { rulePoolFit } from './pool-quota.js';
 import { HARNMEM_API_VERSION } from "./types.js";
@@ -20,6 +20,7 @@ import { Retriever } from "./retrieval.js";
 import { Consolidator } from "./consolidate.js";
 import { exactFieldsEqual, identity, decideDedupe, supersedeOld } from "./lifecycle.js";
 import { anchorClass, anchorCounts, validException, aliasesOf, evidenceCount, evidenceRefs } from "./metadata.js";
+import { tokenize } from "./text.js";
 import { buildDigest, runExtractionAttempt } from "./extract.js";
 import { deployDefaultAssets, loadSynonymGroups } from "./assets.js";
 import { sha256Hex, dayKey, newMemoryId, parseTimestamp, readTextIfExists, withTimeout, } from "./util.js";
@@ -221,7 +222,9 @@ export class HarnMem {
         return block;
     }
     /** Adapter calls this after the model itself wrote a memory this turn. */
-    noteModelWrite() {
+    noteModelWrite(covered = []) {
+        this.session.coveredMessages ??= new Map();
+        for (const m of covered) this.session.coveredMessages.set(m.seq, m.text);
         this.session.modelWrites++;
         this.session.contextDirty = true;
         this.session.pendingReason = "memory_write";
@@ -290,7 +293,7 @@ export class HarnMem {
                 if (!found || found.record.status !== 'active' || found.shard.scope !== 'user' || found.record.sensitive || ['project','decision','permission','config'].includes(found.record.category) || !['user','feedback'].includes(found.record.type) || /权限|授权|配置|设置|桌面|项目|决策|permission|config|desktop|project|decision/i.test([found.record.title,found.record.description,found.record.content,...(found.record.aliases??[])].join(' '))) return null;
                 const aliases = aliasesOf([...(found.record.aliases || []),...input.aliases]);
                 if (!aliases.includes(input.aliases[0])) return null;
-                await this.store.writeRecord(found.shard,{...found.record,aliases,sensitive:found.record.sensitive || sensitiveText(aliases)});
+                await this.store.writeRecord(found.shard,{...found.record,aliases:redactFields(aliases)});
                 id = aliasTarget;
             } else {
                 const result = await this._write(input,this.store,true);
@@ -384,6 +387,7 @@ export class HarnMem {
         // Public input may be a spread of a record read from storage. Symbols belong to the codec.
         const legacyIdentity = input[legacyReplay];
         input = Object.fromEntries(Object.entries(input));
+        if (input.sensitive !== true) input = redactFields(input);
         requireEvidence(input);
         validateExtra(input.extra);
         const warnings = [];
@@ -419,7 +423,7 @@ export class HarnMem {
                 : this.project.id
             : undefined;
         const shard = scope === "shared" ? {scope,name:scope} : this.shardFor(scope, projectId);
-        const sensitive = input.sensitive === true || sensitiveText(input) || sensitiveText([projectId,this.project.name,this.session.id,this.config.harness]);
+        const sensitive = input.sensitive === true;
         if (input.validTo!=null && !Number.isSafeInteger(input.validTo)) throw Error('validTo must be epoch milliseconds');
         validatePool(input.pool);
         const normalized = {
@@ -716,11 +720,6 @@ export class HarnMem {
         return retire(this, opts);
     }
     async pendingAliases(options={}) { return (await import('./shadow-review.js')).confirmAlias(this,options); }
-    async logRuleTrigger({hit,ids,injectedBytes}) {
-        if(this.config.readOnly)return;
-        const {appendShadowRows}=await import('./shadow-log.js');
-        await appendShadowRows(this.store.path('state','router-shadow.jsonl'), [{kind:'rule_trigger',ts:new Date(this.now()).toISOString(),session:this.session.id,hit,ids,injectedBytes}]);
-    }
     async finishShadow(observations,events,complete) { return (await import('./shadow-review.js')).finishShadow(this,observations,events,complete); }
     async reviewHot(options={}) { return (await import('./hot-review.js')).reviewHot(this,options); }
     async resolveSuggestion(options) {
@@ -798,13 +797,14 @@ export class HarnMem {
         const seq = await this.store.peekSeq();
         const manifest = await this.store.readManifest();
         const indexView=committedView(this.store);
+        const selection = this.store.lexicalCacheFiles();
+        const activeFiles = () => selection ? selection.files.map(e => e.file) : indexView.names(this.store.indexPath)
+            .filter(n => !n.startsWith('.') && n.endsWith('.json') && n !== 'manifest.json').map(n => join(this.store.indexPath,n));
         let indexBuiltAt = 0;
         try {
-            for (const file of indexView.names(this.store.indexPath)) {
-                if (!file.endsWith(".json") || file === "manifest.json")
-                    continue;
+            for (const file of activeFiles()) {
                 if (indexView.active) continue;
-                const stat = await fs.stat(join(this.store.indexPath, file));
+                const stat = await fs.stat(file);
                 if (stat.mtimeMs > indexBuiltAt)
                     indexBuiltAt = stat.mtimeMs;
             }
@@ -817,9 +817,9 @@ export class HarnMem {
             projectActive > (governance?.maxProjectRecords ?? 3000);
         let indexSize = 0;
         try {
-            for (const file of indexView.names(this.store.indexPath)) {
-                if (file.endsWith(".json")) indexSize += Buffer.byteLength(indexView.text(join(this.store.indexPath,file)));
-            }
+            const manifestFile = selection?.pointerFile ?? join(this.store.indexPath,'manifest.json');
+            indexSize = Buffer.byteLength(indexView.optional(manifestFile) ?? '');
+            for (const file of activeFiles()) indexSize += Buffer.byteLength(indexView.text(file));
         }
         catch {
             indexSize = 0;
@@ -941,8 +941,8 @@ export class HarnMem {
      * earlier events, so the digest would otherwise never reach the extraction
      * gates (N2 quit path).
      */
-    async readSessionJournal(sessionId = this.session.id) {
-        return this.store.readSessionTranscript(this.config.harness, sessionId);
+    async readSessionJournal(sessionId = this.session.id, source) {
+        return this.store.readSessionTranscript(this.config.harness, sessionId, source);
     }
     // ------------------------------------------------------------------ extract
     /**
@@ -1029,8 +1029,6 @@ export class HarnMem {
             }
             if (!this.config.llm)
                 return { status: "no_llm", added: [], updated: [], merged: [], superseded: [], suggested: 0, skipped: 0 };
-            if (this.session.modelWrites >= (write.skipExtractIfModelWrote ?? 1))
-                return skip("model_wrote");
             const realUserMessages = messages.filter((message) => message.role === "user" && message.text.trim().length > 0);
             if (realUserMessages.length < (write.minUserMessages ?? 3))
                 return skip("too_few_messages");
@@ -1038,8 +1036,11 @@ export class HarnMem {
             // `done/added:0`: name the reason so the audit line is self-explanatory.
             if (buildDigest(messages).length < (write.minDigestChars ?? 500))
                 return skip("digest_too_small");
-            const existing = await this.existingRefs();
-            const extractionMessages = input.prepareExtraction ? await input.prepareExtraction(messages) : messages;
+            
+            const prepared = input.prepareExtraction ? await input.prepareExtraction(messages) : messages;
+            const extractionMessages = prepared.filter(m => this.session.coveredMessages?.get(m.seq) !== m.text);
+            if (!extractionMessages.length) return skip('already_recorded');
+            const existing = await this.existingRefs(buildDigest(extractionMessages));
             // The attempt owns its own deadline and abort channel, so a late
             // response can never be parsed or written after we stop waiting.
             const extractionResult = await runExtractionAttempt(this.config.llm, this.config, {
@@ -1270,12 +1271,18 @@ export class HarnMem {
             if (result.checkpoint) throw err;
         }
     }
-    async existingRefs() {
+    async existingRefs(digest) {
+        const terms = new Set(tokenize(digest, { query: true, stopwords: true }));
         const shard = this.shardFor("project", this.project.id);
         const { records } = await this.store.readShard(shard);
         return records
             .filter((record) => record.status === "active" && !record.sensitive)
-            .slice(0, 60)
+            .map(record => {
+                const words = new Set(tokenize([record.title, ...(record.entities ?? []), ...(record.aliases ?? [])].join(' '), {query:true, stopwords:true}));
+                return {record, score: [...words].filter(term => terms.has(term)).length};
+            })
+            .filter(hit => hit.score > 0).sort((a,b) => b.score - a.score)
+            .slice(0, 8).map(hit => hit.record)
             .map((record) => ({ id: record.id, title: record.title, type: record.type, description: record.description }));
     }
     // ------------------------------------------------------------------- close

@@ -10,7 +10,7 @@ const sha = data=>createHash('sha256').update(data).digest('hex');
 async function bytes(file) {try{return await fs.readFile(file);}catch(e){if(e.code==='ENOENT')return null;throw e;}}
 function checked(store, rel) {
     if (/^@shared\/[A-Za-z0-9_-]{1,80}\.md$/.test(rel) && path.basename(path.dirname(store.home))==='ws') return path.join(path.dirname(path.dirname(store.home)),'shared',rel.slice(8));
-    if (!/^(?:memories\/(?:user|projects\/[\w.-]+)\/(?:[A-Za-z0-9_-]{1,80}|MEMORY)\.md|index\/[\w.-]+\.json|dream\/judged\/[0-9a-f]{64}\.json|state\/(?:seq\.json|audit\.jsonl))$/.test(rel) || rel.split('/').some(p=>p==='.'||p==='..')) throw Error('invalid maintenance journal path');
+    if (!/^(?:memories\/(?:user|projects\/[\w.-]+)\/(?:[A-Za-z0-9_-]{1,80}|MEMORY)\.md|index\/(?:[\w.-]+\.json|\.lexical-current\.pointer)|dream\/judged\/[0-9a-f]{64}\.json|state\/(?:seq\.json|audit\.jsonl))$/.test(rel) || rel.split('/').some(p=>p==='.'||p==='..')) throw Error('invalid maintenance journal path');
     return store.path(...rel.split('/'));
 }
 
@@ -88,7 +88,7 @@ async function snapshot(store,shard,expected,records) {
     for(const row of expected) if(JSON.stringify(await store.readRecord(shard,row.id))!==JSON.stringify(row)) throw conflict(row.id);
     const files=records.map(r=>store.recordPath(shard,r.id));
     for(let i=0;i<records.length;i++) if(!expected.some(r=>r.id===records[i].id) && await bytes(files[i])!==null) throw conflict(records[i].id);
-    const targets=[...files,store.indexFile(shard),store.path('state','seq.json'),store.path('index',shard.name+'.json'),store.path('index','manifest.json'),store.path('state','audit.jsonl')];
+    const targets=[...files,store.indexFile(shard),store.path('state','seq.json'),store.path('index','.lexical-current.pointer'),store.path('state','audit.jsonl')];
     const entries=[];
     for(const file of targets){
         const rel=path.relative(store.home,file).split(path.sep).join('/');checked(store,rel);

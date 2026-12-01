@@ -90,8 +90,18 @@ export function digestFromEvent(event) {
             return null;
     }
 }
+/**
+ * Bounded transcript buffer. Every bound it applies is counted, because a silent
+ * truncation is indistinguishable from a short prompt at extraction time: the
+ * counters below are what `digest_bound` audit rows report (see hot-audit.js),
+ * and they carry numbers only, never the dropped text.
+ */
 export class TranscriptDigest {
     items = [];
+    counts = {truncated: 0, truncatedChars: 0, evicted: 0, userEvicted: 0, seeded: 0};
+    /** High-water mark handed out by `takeCounts`; see that method. */
+    reported = {truncated: 0, truncatedChars: 0, evicted: 0, userEvicted: 0, seeded: 0};
+    get statusCounts() { return {...this.counts}; }
     add(item) {
         if (!item.text.trim())
             return;
@@ -101,9 +111,21 @@ export class TranscriptDigest {
             // would otherwise push every user message out of the 200-entry window and
             // extraction would always skip with `too_few_messages` (N2).
             const evictable = this.items.findIndex((entry) => entry.role !== "user");
-            this.items.splice(evictable >= 0 ? evictable : 0, 1);
+            const at = evictable >= 0 ? evictable : 0;
+            // Count which bound bit: losing tool noise is cheap, losing a real user
+            // prompt shrinks the extraction window (N2).
+            if (this.items[at]?.role === "user")
+                this.counts.userEvicted++;
+            else
+                this.counts.evicted++;
+            this.items.splice(at, 1);
         }
-        this.items.push({ ...item, text: truncate(item.text, MAX_ENTRY_CHARS) });
+        const text = truncate(item.text, MAX_ENTRY_CHARS);
+        if (text !== item.text) {
+            this.counts.truncated++;
+            this.counts.truncatedChars += item.text.length - text.length;
+        }
+        this.items.push({ ...item, text });
     }
     addUser(text) {
         this.add({ role: "user", text });
@@ -127,8 +149,27 @@ export class TranscriptDigest {
      * extraction always skips with `too_few_messages` (N2).
      */
     seed(messages) {
-        for (const message of messages)
+        for (const message of messages) {
+            this.counts.seeded++;
             this.add(message);
+        }
+    }
+    /**
+     * Counter delta since the last call, then rebase. Extraction-time bounding
+     * (truncation, eviction) is invisible in the items themselves, so a caller
+     * that samples this can report "this turn truncated N entries" instead of a
+     * lifetime total that never moves again.
+     */
+    takeCounts() {
+        const delta = {
+            truncated: this.counts.truncated - this.reported.truncated,
+            truncatedChars: this.counts.truncatedChars - this.reported.truncatedChars,
+            evicted: this.counts.evicted - this.reported.evicted,
+            userEvicted: this.counts.userEvicted - this.reported.userEvicted,
+            seeded: this.counts.seeded - this.reported.seeded,
+        };
+        this.reported = { ...this.counts };
+        return delta;
     }
     snapshot() {
         return this.items.map((item) => {

@@ -78,7 +78,7 @@ export declare class SessionManager {
      * logs at warn level (message + ".truncated" / ".failed").
      */
     private logExtraction;
-    private prepareExtraction;
+    private readExtraction;
     /** Open (or reuse) the core engine for a state. Concurrent callers share one open. */
     private open;
     /** Ensure an engine exists before tool use (tools may run before attach settles). */

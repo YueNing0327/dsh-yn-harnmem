@@ -56,8 +56,7 @@ export declare function idf(nDocs: number, df: number): number;
 export declare function bm25fScore(queryTerms: string[], docIdx: number, postings: Map<string, Map<number, number>>, docLens: number[], avgLen: number, params?: Bm25Params): number;
 /** First meaningful paragraph of a markdown body, trimmed for a snippet. */
 export declare function extractSnippet(body: string, maxChars?: number): string;
-/** Cos similarity between two token-count vectors (used by MMR). */
-export declare function cosineTokens(a: Map<string, number>, b: Map<string, number>): number;
+
 /**
  * Query token expansion via the built-in synonym table (zero LLM).
  *

@@ -10,9 +10,11 @@ import {applyConditionalRule} from './rule-trigger.js';
 import { Config, resolveSettings } from "./config.js";
 import { createLogger, logFilePath } from "./log.js";
 import { registerPanelApi } from "./panel-api.js";
-import { DreamScheduler } from './dream-scheduler.js';
+import { startDreamService } from './dream-service.js';
 import { SessionManager } from "./sessions.js";
+import { mountRawLayer } from "./raw-mount.js";
 import { errorMessage } from "./snapshot.js";
+import { installHotAudit } from "./hot-audit.js";
 import { TOOL_SUFFIXES, registerTools } from "./tools.js";
 export const name = "dsh-harnmem";
 /**
@@ -55,6 +57,38 @@ function extractSessionId(payload) {
     return undefined;
 }
 export async function apply(ctx, config) {
+    // An explicitly requested R3 writer must never fall through to the legacy direct writer.
+    if(config?.sourceWrite===true && config.sourceBridge!==true) throw Error('sourceWrite requires sourceBridge');
+    // The feature gate precedes every legacy constructor and every side effect.
+    if (config?.sourceBridge === true) {
+        const loadedCore=await import('@harnmem/core');
+        if(typeof loadedCore.assertSourceAdapterVersion!=='function')throw Error('incompatible source core');
+        await loadedCore.assertSourceAdapterVersion('0.4.55-r2r3.13');
+        const { registerSourceTools } = await import('./source-tools.js');
+        const host = ctx.get?.('harnmemSourceHost');
+        const opts=resolveSettings(config);
+        if (host?.pinHot && config.inject !== 'off' && ctx.systemPrompt?.section) {
+            const {renderSourceHot} = await import('@harnmem/core');
+            ctx.systemPrompt.section({name:'harnmem:hot-index',order:4050,text:exec=>renderSourceHot(host,exec,{toolPrefix:opts.toolPrefix,budget:{injectTokens:opts.injectMaxTokens,hotEntries:opts.hotEntries,...opts.quotas}})});
+        }
+        const maintenance = config.sourceMaintenance === true && host?.maintenanceSurface === true;
+        // No DB, scheduler or subscription is created by a reader. A write host must be provisioned separately.
+        const writer = maintenance && config.sourceWrite === true ? ctx.get?.('harnmemDreamWriter') : undefined;
+        const abstainPolicy = config.sourceAbstainPolicy ?? 'fixed';
+        if (!['fixed', 'tier1', 'tier1-gap'].includes(abstainPolicy)) throw Error('invalid sourceAbstainPolicy');
+        await registerSourceTools({tools:ctx.tools ?? ctx.get?.('tools'),host,toolPrefix:opts.toolPrefix,sourceSearch:config.sourceSearch === true,abstainPolicy,maintenance,writer});
+        if (writer && typeof writer.stage === 'function') {
+            // Subscription is owned/disposed by the Cordis effect. Its source is a trusted host event producer, not a model tool.
+            const producer = ctx.get?.('harnmemDreamProducer') ?? (await import('./source-dream-producer.js')).adaptDreamCandidates(ctx.get?.('harnmemDreamCandidates'));
+            if (typeof producer?.subscribe === 'function' && typeof ctx.effect === 'function')
+                ctx.effect(() => producer.subscribe((exec, delivery, draft) => writer.stage(exec, delivery, draft)));
+        }
+        if (maintenance && writer && config.sourceWrite === true) {
+            const service = await startDreamService(ctx,{settings:opts,log:ctx.logger});
+            ctx.effect?.(function* disposeDream(){yield () => service.close();});
+        }
+        return;
+    }
     const settings = resolveSettings(config);
     // The file sink is the DSH counterpart of pi's ~/.harnmem/logs/pi.jsonl: it
     // makes extraction outcomes and registration failures observable (N2).
@@ -65,8 +99,12 @@ export async function apply(ctx, config) {
         level: settings.log === "on" ? "debug" : "error",
     }, ctx.logger);
     const sessions = new SessionManager(ctx, settings, log);
-    const scheduler = new DreamScheduler(sessions);
-    scheduler.wake();
+    mountRawLayer(ctx, sessions, log);
+    // Independent, pure hook: flushes the digest bound counters to audit. It
+    // registers no engine/scheduler state and touches no injected text, so a
+    // failure here can never affect injection or extraction.
+    installHotAudit(ctx, sessions, log);
+    const scheduler = await startDreamService(ctx,sessions);
     log.debug("plugin.apply", {
         home: settings.home,
         inject: settings.inject,

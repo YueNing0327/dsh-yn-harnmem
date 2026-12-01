@@ -23,6 +23,11 @@ export interface ExtractLlmSettings {
 }
 /** Raw config as written in a profile's cordis.patch.yml (all keys optional). */
 export interface DshHarnMemConfig {
+    sourceBridge?: boolean;
+    sourceSearch?: boolean;
+    sourceAbstainPolicy?: 'fixed' | 'tier1' | 'tier1-gap';
+    sourceMaintenance?: boolean;
+    sourceWrite?: boolean;
     shadow?: boolean;
     ruleTrigger?: boolean;
     homeLayout?: "per-workspace" | "shared";
@@ -46,6 +51,7 @@ export interface DshHarnMemConfig {
     llmTimeoutMs?: number;
     /** Optional extraction-only route; empty keeps the session route. */
     extractLlm?: ExtractLlmSettings;
+    dreamLlm?: ExtractLlmSettings;
     consolidateEveryWrites?: number;
     autoArchive?: boolean;
     autoTrash?: boolean;
@@ -85,6 +91,7 @@ export interface EffectiveSettings {
     projectScope: boolean;
     llmTimeoutMs: number;
     extractLlm: ExtractLlmSettings;
+    dreamLlm: ExtractLlmSettings;
     consolidateEveryWrites: number;
     autoArchive: boolean;
     autoTrash: boolean;
@@ -121,6 +128,7 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
     autoExtract: Schema<boolean, boolean, "defined">;
     projectScope: Schema<boolean, boolean, "defined">;
     llmTimeoutMs: Schema<number, number, "defined">;
+    dreamLlm: Schema<ExtractLlmSettings>;
     extractLlm: Schema<{
         provider?: string;
         model?: string;
@@ -150,6 +158,7 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
     autoExtract: Schema<boolean, boolean, "defined">;
     projectScope: Schema<boolean, boolean, "defined">;
     llmTimeoutMs: Schema<number, number, "defined">;
+    dreamLlm: Schema<ExtractLlmSettings>;
     extractLlm: Schema<{
         provider?: string;
         model?: string;

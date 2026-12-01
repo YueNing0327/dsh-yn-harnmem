@@ -100,9 +100,10 @@ export interface ContextBlock {
     ruleCandidates?:RuleCandidate[];
     earliestValidTo?: number | null;
     warnings: string[];
+    /** Structured hot-layer findings behind `warnings` (ids/counts only). */
+    issues?: import('./retrieval.js').HotIssue[];
     /** Byte-stable injected text. Empty string when there is nothing to inject. */
     text: string;
-    warnings: string[];
     reason: ContextReason;
     /** Timestamp the snapshot was built (ms). Never embed this in per-turn text. */
     snapshotAt: number;
@@ -130,12 +131,13 @@ export interface SearchOptions {
     asOf?: number | string;
     /** Restrict to records mentioning this entity. */
     entity?: string;
-    /** Weight override for the lexical signal (advanced). */
+    /** Legacy input. Authored-note rank is lexical only, independent of weights. */
     weights?: Partial<Record<"lex" | "imp" | "conf" | "rec" | "use" | "pin" | "link" | "stale", number>>;
     /** Include per-signal score breakdowns. */
     debug?: boolean;
 }
 export interface ScoreParts {
+    /** Normalized lexical confidence signal for refusal; not the ranking score. */
     lex: number;
     imp: number;
     conf: number;
@@ -144,6 +146,7 @@ export interface ScoreParts {
     pin: number;
     link: number;
     stale: number;
+    /** Raw positive lexical evidence used for ordering. */
     total: number;
 }
 export interface RedactedSearchHit { id: string; title: string; sensitive: true; }
@@ -172,7 +175,16 @@ export interface SearchHit {
 export interface SearchResult {
     query: string;
     total: number;
+    /** Budget-limited, redacted display projection (legacy serialized field). */
     results: (SearchHit | RedactedSearchHit)[];
+    /** Direct alias of results (non-enumerable, to avoid duplicating full bodies). */
+    readonly hits: (SearchHit | RedactedSearchHit)[];
+    /** Positive lexical matches in deterministic order, before display budget. */
+    retrieval: { id: string; score: number; zeroEvidence: boolean }[];
+    /** Authored notes never fill unused rank positions. */
+    zeroEvidence: string[];
+    /** Exact legacy alias endpoints only; navigation is not answer evidence. */
+    navigation: { kind: 'exact-alias'; ids: string[] } | null;
     /** True when the engine decided not to recall anything (no confident match). */
     abstained: boolean;
     /** True when results are surfaced despite abstention as low-confidence evidence. */

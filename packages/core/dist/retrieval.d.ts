@@ -1,5 +1,5 @@
 /**
- * Retrieval: BM25F query search + deterministic hot-index assembly for context
+ * Retrieval: source-typed lexical search and independent deterministic hot-index assembly.
  * injection. No embeddings, no network. See docs/design/03-retrieval.md.
  */
 import type { ContextBlock, ContextReason, HarnMemConfig, ReadOptions, ReadResult, ScoreParts, SearchOptions, SearchResult } from "./types.js";
@@ -31,26 +31,12 @@ export declare class Retriever {
     }>;
     resetUsage(): void;
     private shards;
-    private queryTerms;
-    /** Original (non-synonym-expanded) query terms; used for ranking strength. */
-    private baseQueryTerms;
-    /**
-     * Eligibility filter shared by lexical scoring and link diffusion. Kept out
-     * of the per-shard scorer so link-boosted docs get the same status/as-of/
-     * entity/time-window treatment as lexically matched ones.
-     */
     private isEligible;
-    /**
-     * Final score for one candidate. `lex` combines relative BM25 strength with
-     * BM25 saturation: raw/(raw+2) alone loses the exact-rare-token advantage
-     * (S9: gold raw 37.9 -> .950 vs distractor .919); minmax/maxRaw separates the
-     * best match (gold ~.95 vs distractor ~.31) while absolute weak matches stay
-     * low. ScoreParts.lex remains 0..1.
-     */
-    private buildCandidate;
+    private scoreParts;
+    private rankAuthored;
+    private aliasNavigation;
     search(opts: SearchOptions): Promise<SearchResult>;
     private shouldAbstain;
-    private mmr;
     private renderHitCost;
     private noteUsage;
     /** Read one memory (optionally as-of a historical time). */
@@ -94,6 +80,24 @@ export interface HotContextOptions {
     hotEntries: number;
     decayPerHour: number;
 }
+/** A structured layout finding; `code` maps to a dream-scheduler symptom kind. */
+export interface HotIssue {
+    code: 'sensitive' | 'sensitive_missing' | 'validTo_expired' | 'digest_stale' | 'digest_block' | 'pinned_overflow' | 'oversize' | 'hot_budget';
+    /** Memory id, digest name, or pool key ('rule' | 'profile' | 'hot'). Never free text. */
+    id: string;
+    scope?: string;
+    validTo?: number;
+    since?: number;
+    bytes?: number;
+    byteBudget?: number;
+    tokens?: number;
+    tokenBudget?: number;
+    pinned?: number;
+    overflow?: number;
+    cap?: number;
+    pool?: string;
+    sources?: number;
+}
 /** Expired active rows are excluded before allocation; warnings include validTo_expired:<id>. */
 export interface HotContextLayout {
     ruleBytes:number;
@@ -105,6 +109,11 @@ export interface HotContextLayout {
     ids: string[];
     tokensEstimate: number;
     hasContent: boolean;
+    /** Structured counterparts of `warnings` (ids/counts only, no bodies). */
+    issues: HotIssue[];
+    /** Records eligible to appear in this render (candidate set for coverage). */
+    eligibleIds: string[];
+    budget: { tokenBudget: number; byteBudget: number };
 }
 /**
  * Deterministic hot-index layout shared by the async engine path and the

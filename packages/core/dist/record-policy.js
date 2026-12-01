@@ -16,6 +16,23 @@ const SENSITIVE_PATTERNS = [
     /(身份证|护照|银行卡|信用卡)\D{0,6}\d{6,}/,
     /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
 ];
+export function redactText(text) {
+    // The existing PEM rule identifies a header. Mask the key material it introduces too.
+    text = text.replace(/-----BEGIN ([A-Z ]*PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/g, '[已脱敏]');
+    for (const pattern of SENSITIVE_PATTERNS) {
+        text = text.replace(new RegExp(pattern.source, pattern.flags + 'g'), match => {
+            const prefix = match.match(/^(?:api[_-]?key|secret|password|passwd|token|credential)\s*[:=]\s*|^(?:身份证|护照|银行卡|信用卡)\D{0,6}(?=\d)/i);
+            return (prefix?.[0] ?? '') + '[已脱敏]';
+        });
+    }
+    return text;
+}
+export function redactFields(value) {
+    if (typeof value === 'string') return redactText(value);
+    if (Array.isArray(value)) return value.map(redactFields);
+    if (!value || typeof value !== 'object') return value;
+    return Object.fromEntries(Reflect.ownKeys(value).map(k => [typeof k === 'string' ? redactText(k) : k, redactFields(value[k])]));
+}
 function looksSensitive(text) {
     return SENSITIVE_PATTERNS.some((pattern) => pattern.test(text));
 }

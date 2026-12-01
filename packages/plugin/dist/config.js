@@ -46,6 +46,7 @@ export const DEFAULT_SETTINGS = {
     // are applied only to purpose='extraction' calls, so consolidation/synthesis
     // keep using the session route. maxTokens is an upper bound passed to core.
     extractLlm: {},
+    dreamLlm: {},
     consolidateEveryWrites: 25,
     autoArchive: false,
     autoTrash: false,
@@ -159,8 +160,11 @@ export function resolveSettings(raw, env = process.env) {
     const input = isRecord(raw) ? raw : {};
     const maxExternalRefs = input.maxExternalRefs === undefined ? DEFAULT_SETTINGS.maxExternalRefs : input.maxExternalRefs;
     if (!Number.isSafeInteger(maxExternalRefs) || maxExternalRefs < 0) throw Error('maxExternalRefs must be a nonnegative safe integer');
-    const threshold = input.governance?.dreamThreshold;
-    if (threshold !== undefined && (!Number.isFinite(threshold) || threshold < 0 || threshold > 1)) throw Error('dreamThreshold must be in [0,1]');
+    // `governance.autoDream` / `governance.dreamThreshold` are retired legacy
+    // knobs kept only as config passthrough (exact value preserved, no plugin
+    // behaviour branches on them). They are deliberately NOT validated here:
+    // the live dream path in dream.js re-checks the threshold it actually uses,
+    // so an out-of-range legacy value must not make apply() fail.
     const homeLayout = input.homeLayout ?? DEFAULT_SETTINGS.homeLayout;
     if (!["shared","per-workspace"].includes(homeLayout)) throw Error("invalid homeLayout");
     const quotas = {};
@@ -194,6 +198,7 @@ export function resolveSettings(raw, env = process.env) {
         projectScope: toBool(input["projectScope"], DEFAULT_SETTINGS.projectScope),
         llmTimeoutMs: toInt(input["llmTimeoutMs"], DEFAULT_SETTINGS.llmTimeoutMs, 1000, 120_000),
         extractLlm: toExtractLlm(input["extractLlm"]),
+        dreamLlm: toDreamRoute(input.dreamLlm),
         consolidateEveryWrites: toInt(input["consolidateEveryWrites"], DEFAULT_SETTINGS.consolidateEveryWrites, 0, 1000),
         autoArchive: toBool(input["autoArchive"], DEFAULT_SETTINGS.autoArchive),
         autoTrash: toBool(input["autoTrash"], DEFAULT_SETTINGS.autoTrash),
@@ -209,7 +214,18 @@ export function resolveSettings(raw, env = process.env) {
  * Plugin config schema exported to the host. Every key mirrors
  * `DEFAULT_SETTINGS` and is optional, so an empty profile config is valid.
  */
+function toDreamRoute(value) {
+    if (value == null) return {};
+    try { return toExtractLlm(value); }
+    catch (e) { throw Error(e.message.replaceAll('extractLlm','dreamLlm')); }
+}
 export const Config = Schema.object({
+    dreamLlm: Schema.transform(Schema.any(), toDreamRoute),
+    sourceBridge: Schema.boolean().default(false),
+    sourceSearch: Schema.boolean().default(false),
+    sourceAbstainPolicy: Schema.union(['fixed', 'tier1', 'tier1-gap']).default('fixed'),
+    sourceMaintenance: Schema.boolean().default(false),
+    sourceWrite: Schema.boolean().default(false),
     governance: Schema.object({ autoDream: Schema.boolean(), dreamThreshold: Schema.number(), dreamSchedule: Schema.boolean().default(true), maintenanceCheck: Schema.boolean().default(true), dreamTime: Schema.string().pattern(/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$(?![\s\S])/).default("23:00"), dreamAutoTypes: Schema.array(Schema.union(AUTO_TYPES)).default(AUTO_TYPES), dreamReviewTerms: Schema.array(String).default([]) }),
     allowExternalEvidence: Schema.boolean().default(DEFAULT_SETTINGS.allowExternalEvidence),
     maxExternalRefs: Schema.number().default(DEFAULT_SETTINGS.maxExternalRefs),

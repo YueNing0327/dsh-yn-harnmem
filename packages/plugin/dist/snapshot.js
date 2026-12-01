@@ -8,8 +8,12 @@
  * Rebuilds go through `HarnMem.ensureContext()`, which is itself deterministic.
  */
 import { createHash } from "node:crypto";
+import { emitHotAudit } from "./hot-audit.js";
 /** Budget for an async rebuild on the pre-step fast path (08 §3). */
 export const PRE_STEP_BUDGET_MS = 300;
+/** Rebuild reasons that may name themselves in an audit row; all else is "other". */
+const AUDIT_REASONS = new Set(["session_start", "resume", "compaction", "memory_write", "day_rollover", "always"]);
+const auditReason = (reason) => AUDIT_REASONS.has(reason) ? reason : "other";
 export function sha256(text) {
     return createHash("sha256").update(text, "utf8").digest("hex");
 }
@@ -50,6 +54,16 @@ export class SnapshotManager {
         if (block?.earliestValidTo != null && this.clockNow() >= block.earliestValidTo) {
             this.withheld.add(block);
             this.counts.withheld++;
+            // Durable counterpart of the in-memory counter: the scheduler and the
+            // replay study need the moment injection went dark, not just a number
+            // that dies with the process.
+            emitHotAudit("hot_withheld", {
+                reason: "deadline",
+                since: block.earliestValidTo,
+                bytes: Buffer.byteLength(block.text ?? "", "utf8"),
+                tokens: Number.isFinite(block.tokensEstimate) ? block.tokensEstimate : 0,
+                ids: Array.isArray(block.ids) ? block.ids.length : 0,
+            }, this.engine, "withheld|" + (this.snap?.sha ?? "block"));
             return "";
         }
         return block?.text ?? "";
@@ -75,6 +89,15 @@ export class SnapshotManager {
         this.snap = snapshot;
         this.dirty = false;
         this.dirtyReason = reason;
+        // De-duplicated by the block hash: a rebuild that returns byte-identical
+        // content writes nothing, so a long clean session stays quiet.
+        emitHotAudit("hot_snapshot", {
+            reason: auditReason(reason),
+            bytes: Buffer.byteLength(block.text ?? "", "utf8"),
+            tokens: Number.isFinite(block.tokensEstimate) ? block.tokensEstimate : 0,
+            ids: Array.isArray(block.ids) ? block.ids.length : 0,
+            withheld: this.withheld.has(block) ? 1 : 0,
+        }, this.engine, snapshot.sha);
         return snapshot;
     }
     /**
@@ -116,6 +139,9 @@ export class SnapshotManager {
                 // fail closed: keep the previous bytes, retry on the next trigger.
                 this.counts.failed++;
                 this.log.warn("snapshot.failed", { reason: effective, error: errorMessage(err) });
+                // Code only: an error message can carry a path or a record body.
+                const code = typeof err?.code === "string" && /^[A-Z][A-Z0-9_]{1,31}$/.test(err.code) ? err.code : null;
+                emitHotAudit("hot_refresh_failed", { reason: auditReason(effective), code }, this.engine, code ?? "failed");
             }
         })();
         this.inflight = work;
@@ -129,6 +155,11 @@ export class SnapshotManager {
                 if (outcome === "timeout") {
                     this.counts.timeout++;
                     this.log.warn("snapshot.timeout", { reason: effective, budgetMs });
+                    emitHotAudit("hot_refresh_timeout", {
+                        reason: auditReason(effective),
+                        budgetMs,
+                        bytes: Buffer.byteLength(this.snap?.block?.text ?? "", "utf8"),
+                    }, this.engine, auditReason(effective) + "|" + budgetMs);
                     // Keep `dirty` so the next pre-step retries; `work` keeps running in
                     // the background and its result is adopted when it settles.
                 }

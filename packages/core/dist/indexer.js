@@ -1,12 +1,15 @@
-import { committedView } from './committed-view.js';
+import { committedView, stableRead } from './committed-view.js';
+import { compatibleProfile, objectFile, publishSnapshot, readObject, readSnapshot, stageObject } from './migration-store.js';
+import { lexicalProfile, sourceTermBag, bm25TermScore } from './lexical-source.js';
 import { poolOf } from './pool.js';
 import { captureShard, indexFileStamp } from './index-verification.js';
 import { clearEntries, dropEntry, retainEntry, touchEntry } from './index-residency.js';
 import { noteAdmission, noteTiming } from './timing.js';
-import { fieldsOf } from "./config.js";
-import { DEFAULT_BM25, idf, weightedTerms } from "./text.js";
+import { idf } from './text.js';
 import { sha256Hex } from "./util.js";
+import {redactFields} from './record-policy.js';
 export class ShardIndex {
+    lexicalProfile = lexicalProfile('authored_note');
     name;
     seq;
     docs;
@@ -63,21 +66,21 @@ export class ShardIndex {
         return this.adjacency().incoming.get(id) ?? [];
     }
     static build(name, records, seq, config, shard) {
-        const fields = fieldsOf(config);
         const docs = [];
         const docLens = [];
         const docTerms = [];
         const postings = new Map();
         const ttl = config.retrieval?.ttlDays ?? {};
-        records.forEach((record, idx) => {
-            const { tf, len } = weightedTerms({
+        records.forEach((sourceRecord, idx) => {
+            const record = redactFields(sourceRecord);
+            const { tf, len } = sourceTermBag('authored_note', {
                 title: record.title,
                 description: record.description,
                 aliases: record.aliases ?? [],
                 tags: record.tags,
                 entities: record.entities,
                 body: record.content,
-            }, fields);
+            });
             docs.push({
                 id: record.id,
                 shard: name,
@@ -123,6 +126,7 @@ export class ShardIndex {
         return new ShardIndex(name, seq, docs, docLens, avgLen, docTerms, postings);
     }
     static fromJson(json) {
+        if (!compatibleProfile(json.lexicalProfile)) throw Error('incompatible lexical index');
         const postings = new Map();
         for (const [term, list] of Object.entries(json.postings ?? {})) {
             const map = new Map();
@@ -133,7 +137,7 @@ export class ShardIndex {
         return new ShardIndex(json.name, json.seq, json.docs, json.docLens, json.avgLen, json.docTerms ?? [], postings);
     }
     toJson(builtAt) {
-        const postings = {};
+        const postings = Object.create(null);
         for (const [term, map] of this.postings) {
             const list = [];
             for (const [idx, w] of map)
@@ -141,7 +145,8 @@ export class ShardIndex {
             postings[term] = list;
         }
         return {
-            version: 2,
+            version: 3,
+            lexicalProfile: this.lexicalProfile,
             name: this.name,
             seq: this.seq,
             builtAt,
@@ -160,15 +165,14 @@ export class ShardIndex {
         return idf(this.docs.length, this.df(term));
     }
     /** Raw BM25F score for one doc. */
-    score(queryTerms, docIdx, params = DEFAULT_BM25) {
+    score(queryTerms, docIdx, params = this.lexicalProfile) {
         let score = 0;
         const docLen = this.docLens[docIdx] ?? this.avgLen;
-        const norm = params.k1 * (1 - params.b + (params.b * docLen) / (this.avgLen || 1));
         for (const term of queryTerms) {
             const wTf = this.postings.get(term)?.get(docIdx);
             if (!wTf)
                 continue;
-            score += this.idfOf(term) * ((wTf * (params.k1 + 1)) / (wTf + norm));
+            score += bm25TermScore(params, wTf, this.df(term), this.docs.length, docLen, this.avgLen);
         }
         return score;
     }
@@ -222,6 +226,12 @@ export class IndexManager {
     constructor(store, config) {
         this.store = store;
         this.config = config;
+        if (!store.readOnly) store.repairLexicalCache = async name => {
+            if (name === undefined) { await this.rebuildAll(); return; }
+            const shard = (await store.listShards(true)).find(s => s.name === name);
+            if (!shard) throw Error('unknown shard: '+name);
+            await this.rebuild(shard);
+        };
     }
     setConfig(config) {
         this.config = config;
@@ -258,6 +268,8 @@ export class IndexManager {
     /** Reuse a validated base only in a plain view of the shard. */
     async get(shard, options = {}) {
         const applyUsage = options.applyUsage !== false;
+        if (this.config.readOnly || this.store.readOnly)
+            return stableRead(this.store,undefined,() => this._get(shard,applyUsage));
         if (committedView(this.store).active) return this.readIndex(shard,applyUsage);
         return this.store.exclusive(() => this._get(shard, applyUsage));
     }
@@ -275,111 +287,99 @@ export class IndexManager {
         const ordered = object => Object.entries(object).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
         return sha256Hex(JSON.stringify([
             shard.name, shard.scope, shard.project, seq, source.digest,
-            ordered(fieldsOf(config)), ordered(config.retrieval?.ttlDays ?? {}),
+            lexicalProfile('authored_note'), ordered(config.retrieval?.ttlDays ?? {}),
         ]));
     }
     async _get(shard, applyUsage) {
-        if (committedView(this.store).active) return this.readIndex(shard,applyUsage);
-        const started = performance.now();
-        const config = this.config;
-        const seq = await this.store.getShardSeq(shard.name);
-        // A journal may have appeared while awaiting the sequence in a read-only store.
         if (committedView(this.store).active) return this.readIndex(shard, applyUsage);
-        const dir = this.store.shardDir(shard);
-        const file = this.store.indexCacheFile(shard.name);
-        const cached = this.cache.get(dir);
-        let source = captureShard(dir, !cached);
-        let sourceKey = this.sourceKey(shard, seq, source, config);
-        const stamp = indexFileStamp(file);
-        if (cached?.sourceKey === sourceKey && cached.stamp === stamp) {
+        const started = performance.now(), config = this.config;
+        const readOnly = config.readOnly || this.store.readOnly;
+        const seq = await this.store.getShardSeq(shard.name);
+        const dir = this.store.shardDir(shard), cached = this.cache.get(dir);
+        const snapshot = readSnapshot(this.store), entry = snapshot?.shards.find(e => e.name === shard.name && e.scope === shard.scope);
+        const source = captureShard(dir, !cached);
+        const key = this.sourceKey(shard, seq, source, config);
+        // A stamp is just an admission shortcut for an already verified object.
+        const valid = entry?.sourceKey === key && entry.seq === seq;
+        const stamp = valid && indexFileStamp(objectFile(this.store,entry.hash));
+        const current = readOnly || (snapshot && snapshot.seq === await this.store.getSeq());
+        if (current && cached?.sourceKey === key && (valid && stamp && cached.hash === entry.hash && stamp === cached.stamp || readOnly && !valid && !cached.hash)) {
             touchEntry(cached);
-            if (!config.readOnly) await this.refreshManifest();
             return applyUsage ? this.applyUsage(cached.index) : cached.index;
         }
+        const raw = current && valid && readObject(this.store,entry);
         let index;
-        const raw = await this.store.loadIndex(shard.name, sourceKey);
-        if (raw?.version === 3 && raw.name === shard.name && raw.seq === seq) {
+        if (raw) {
             index = ShardIndex.fromJson(raw);
-            if (!config.readOnly) await this.refreshManifest();
+            this.retain(shard,dir,{sourceKey:key,hash:entry.hash,stamp,index},'load',started);
+        } else if (readOnly || !source.bytes?.size && !entry && !(await this.store.listShards(true)).some(s => s.name === shard.name && s.scope === shard.scope)) {
+            // A not-yet-created project shard has no object to persist. A true
+            // read-only miss (including a damaged pointer) never writes or locks.
+            const full = source.bytes ? source : captureShard(dir);
+            index = ShardIndex.build(shard.name, await this.readRecords(shard,full), seq, config, shard);
+            this.retain(shard,dir,{sourceKey:this.sourceKey(shard,seq,full,config),hash:null,stamp:null,index},'rebuild',started);
         } else {
-            const rebuildStarted = performance.now();
-            // A warm miss needs one captured snapshot for both parsing and the persisted key.
-            if (!source.bytes) {
-                source = captureShard(dir);
-                sourceKey = this.sourceKey(shard, seq, source, config);
-            }
-            const records = await this.readRecords(shard, source);
-            index = ShardIndex.build(shard.name, records, seq, config, shard);
-            if (!config.readOnly) await this.persist(shard, records, index, sourceKey);
-            noteTiming(this.store.home, 'rebuild', performance.now() - rebuildStarted);
+            // Reconcile ALL shards first, not just the first shard opened on boot.
+            const built = await this.buildGeneration(shard);
+            index = built[0] ?? await this.readIndex(shard,false);
         }
-        // Store the stamp seen before loading, unless we replaced the derived file.
-        // A subsequent read must not confuse an externally replaced file with this load.
-        const persisted = !config.readOnly && !(raw?.version === 3 && raw.name === shard.name && raw.seq === seq);
-        this.retain(shard, dir, { sourceKey, stamp: persisted ? indexFileStamp(file) : stamp, index }, raw?.version === 3 && raw.name === shard.name && raw.seq === seq || persisted ? 'load' : 'rebuild', started);
-        noteTiming(this.store.home, 'cold', performance.now() - started);
+        noteTiming(this.store.home,'cold',performance.now()-started);
         return applyUsage ? this.applyUsage(index) : index;
     }
-    async refreshManifest() {
-        if ((await this.store.readManifest())?.seq !== await this.store.getSeq()) await this.saveManifest();
-    }
-    /** Force rebuild of a shard (writes new index + manifest entry). */
     async rebuild(shard) {
-        return this.store.exclusive(() => this._rebuild(shard));
-    }
-    async _rebuild(shard, trash = undefined) {
-        const started = performance.now();
-        const dir = this.store.shardDir(shard);
-        const config = this.config;
-        const seq = await this.store.getShardSeq(shard.name);
-        const source = captureShard(dir);
-        const records = await this.readRecords(shard, source);
-        const index = ShardIndex.build(shard.name, records, seq, config, shard);
-        const key = this.sourceKey(shard, seq, source, config);
-        await this.persist(shard, records, index, key, trash);
-        this.retain(shard, dir, { sourceKey: key, stamp: indexFileStamp(this.store.indexCacheFile(shard.name)), index }, 'load', started);
-        noteTiming(this.store.home, 'rebuild', performance.now() - started);
-        return index;
-    }
-    async persist(shard, records, index, sourceKey, trash) {
-        const json = index.toJson(Date.now());
-        const ids = new Set(records.map(record => record.id));
-        const dropped = [];
-        for (const {record} of trash ?? await this.store.readTrash()) {
-            if (record.scope !== shard.scope || (record.scope === 'project' && record.project !== shard.project) || ids.has(record.id)) continue;
-            dropped.push({id: record.id, status: 'dropped'});
-            ids.add(record.id);
-        }
-        if (dropped.length) json.dropped = dropped;
-        await this.store.saveIndex(shardKeyOf(shard), json, sourceKey);
-        await this._saveManifest(shard.name, index.docs.length);
+        if (this.config.readOnly || this.store.readOnly) throw Error('HarnMem is read-only');
+        return this.store.exclusive(async () => (await this.buildGeneration(shard,true))[0] ?? this.readIndex(shard,false));
     }
     async rebuildAll() {
-        return this.store.exclusive(() => this._rebuildAll());
+        if (this.config.readOnly || this.store.readOnly) throw Error('HarnMem is read-only');
+        return this.store.exclusive(() => this.buildGeneration(undefined,true));
     }
-    async _rebuildAll() {
-        const shards = await this.store.listShards();
-        const out = [];
-        const trash = await this.store.readTrash();
-        for (const shard of shards)
-            out.push(await this._rebuild(shard, trash));
-        await this.store.writeManifest(await this.store.getSeq(), out.map((index, pos) => ({ name: index.name, scope: shards[pos].scope, docs: index.docs.length })));
-        return out;
-    }
-    async saveManifest() {
-        return this.store.exclusive(() => this._saveManifest());
-    }
-    async _saveManifest(name, docs) {
-        // A missing or corrupt whole manifest has no trustworthy baseline. Preserve
-        // the recovery contract: validate source files before replacing it.
-        if (await this.store.readManifest() === null) {
-            for (const shard of await this.store.listShards()) {
-                const {errors} = await this.store.readShard(shard, true);
-                if (errors.length) throw Error('unreadable records: ' + errors.map(e => e.file + ': ' + e.message).join(', '));
+    // Called with the per-home writer lock. No write targets a .8 cache file.
+    // Existing verified objects are shared by generations, untouched and immutable.
+    async buildGeneration(requested, force = false) {
+        const store = this.store, config = this.config, started = performance.now();
+        const seq = await store.getSeq(), shards = await store.listShards(true);
+        const old = readSnapshot(store), entries = [], out = [], retain = [];
+        let trash;
+        for (const shard of shards) {
+            const want = !requested || requested.name === shard.name && requested.scope === shard.scope;
+            const dir = store.shardDir(shard), seq = await store.getShardSeq(shard.name);
+            const source = captureShard(dir), key = this.sourceKey(shard,seq,source,config);
+            let entry = old?.shards.find(e => e.name === shard.name && e.scope === shard.scope && e.seq === seq && e.sourceKey === key);
+            const raw = !(force && want) && readObject(store,entry);
+            let index;
+            if (raw) {
+                if (want) index = ShardIndex.fromJson(raw);
+            } else {
+                const records = await this.readRecords(shard,source);
+                index = ShardIndex.build(shard.name, records, seq, config, shard);
+                const json = index.toJson(Date.now());
+                const ids = new Set(records.map(r => r.id)), dropped = [];
+                if (ids.size !== records.length) throw Error('duplicate record ids in shard: ' + shard.name);
+                for (const {record} of trash ??= await store.readTrash()) {
+                    if (record.scope !== shard.scope || shard.scope === 'project' && record.project !== shard.project || ids.has(record.id)) continue;
+                    dropped.push({id:record.id,status:'dropped'}); ids.add(record.id);
+                }
+                if (dropped.length) json.dropped = dropped;
+                entry = await stageObject(store,shard,json,key);
             }
+            entries.push(entry);
+            if (want) { out.push(index); retain.push({shard,dir,entry,index}); }
         }
-        const entries = await this.store.manifestEntries(name, docs);
-        await this.store.writeManifest(await this.store.getSeq(), entries);
+        const verifySources = async () => {
+            const now = await store.listShards(true);
+            const ids = ss => ss.map(s => JSON.stringify([s.scope,s.name])).sort().join(';');
+            if (await store.getSeq() !== seq || ids(now) !== ids(shards)) throw Error('source changed during lexical migration');
+            for (const [i,s] of shards.entries()) {
+                const key = this.sourceKey(s, await store.getShardSeq(s.name), captureShard(store.shardDir(s),false), config);
+                if (key !== entries[i].sourceKey) throw Error('source changed during lexical migration: '+s.name);
+            }
+        };
+        await publishSnapshot(store, seq, entries, {beforePublish:this.beforePublish, verifySources});
+        for (const {shard,dir,entry,index} of retain)
+            this.retain(shard,dir,{sourceKey:entry.sourceKey,hash:entry.hash,stamp:indexFileStamp(objectFile(store,entry.hash)),index},'load',started);
+        noteTiming(store.home,'rebuild',performance.now()-started);
+        return out;
     }
     get size() {
         let n = 0;

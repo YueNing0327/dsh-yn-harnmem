@@ -119,17 +119,14 @@ export declare class Store {
      * an adapter that only kept a process-local digest would always hit the
      * `too_few_messages` gate at the next quit. Adapters use this to rehydrate.
      */
-    readSessionTranscript(harness: string, sessionId: string): Promise<TranscriptMessage[]>;
+    readSessionTranscript(harness: string, sessionId: string, source?: {sessionId: string; readRaw(): Promise<TranscriptMessage[] | null>; readDsh(): Promise<TranscriptMessage[]>}): Promise<TranscriptMessage[]>;
     listDigests(shard: ShardRef): Promise<DigestEntry[]>;
     /** Load/save per-shard search index JSON. */
+    lexicalCacheFiles(): ReturnType<typeof import('./migration-store.js').cacheFiles>;
     indexCacheFile(name: string): string;
     loadIndex(name: string, sourceKey?: string): Promise<unknown | null>;
     saveIndex(name: string, value: unknown, sourceKey?: string): Promise<void>;
-    readManifest(): Promise<{
-        version: number;
-        seq: number;
-        shards: unknown[];
-    } | null>;
+    readManifest(): Promise<import('./migration-store.js').LexicalManifest | null>;
     writeManifest(seq: number, shards: unknown[]): Promise<void>;
     /** Rebuild human-readable MEMORY.md for a shard from its files. */
     rebuildIndexFile(shard: ShardRef): Promise<number>;

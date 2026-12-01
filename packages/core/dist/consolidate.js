@@ -3,11 +3,8 @@
  * enforcement; optional LLM digest writing. Never destructive: removals go to
  * `trash/` and every action is audited.
  */
-import { promises as fs } from "node:fs";
-import { join } from "node:path";
 import { contentSimilarity, recordSimhash, retentionDecision, trashDecision, retention as retentionValue, valueScore, } from "./lifecycle.js";
-import { resolvePrompt, DEFAULT_CONSOLIDATE_PROMPT, ensurePromptFiles } from "./extract.js";
-import { fillPrompt } from "./assets.js";
+import { ensurePromptFiles } from "./extract.js";
 import { hamming64, newMemoryId } from "./util.js";
 import { governanceOf } from "./config.js";
 export class Consolidator {
@@ -43,6 +40,7 @@ export class Consolidator {
             await ensurePromptFiles(this.store.home);
         const governance = governanceOf(this.config);
         if (!dryRun) await (await import('./trash-expiry.js')).archiveExpiredTrash(this.store, startedAt, governance.trashGraceDays);
+        let trashed = false;
         const canTrash = !opts.scheduled && governance.autoTrash === true;
         const shards = await this.store.listShards();
         for (const shard of shards) {
@@ -69,6 +67,7 @@ export class Consolidator {
                     report.skipped++;
                     continue;
                 }
+                trashed = true;
                 await this.store.moveToTrash(shard, record, this.now());
                 await this.store.audit({ ts: this.now(), kind: "trash", ids: [record.id], reason: "cold-archive" });
             }
@@ -96,12 +95,8 @@ export class Consolidator {
                     await this.store.audit({ ts: this.now(), kind: "archive", ids: [record.id], reason: "capacity" });
                 }
             }
-            if (this.config.llm && !dryRun && !opts.mechanicalOnly) {
-                const written = await this.writeDigests(shard, this.config.llm, opts.maxLlmCalls ?? 3, report);
-                report.digestsWritten.push(...written);
-            }
         }
-        if (!dryRun)
+        if (!dryRun && (!opts.mechanicalOnly || trashed || report.archived.length || report.supersededChainsCompressed))
             await this.index.rebuildAll();
         report.finishedAt = this.now();
         return report;
@@ -112,6 +107,7 @@ export class Consolidator {
     }
     findDuplicates(records) {
         const active = records.filter((record) => record.status === "active" && !record.sensitive);
+        const hashes = active.map(recordSimhash);
         const used = new Set();
         const pairs = [];
         for (let i = 0; i < active.length; i++) {
@@ -126,7 +122,7 @@ export class Consolidator {
                     continue;
                 if (a.scope === "project" && a.project !== b.project)
                     continue;
-                if (hamming64(recordSimhash(a), recordSimhash(b)) > 3)
+                if (hamming64(hashes[i], hashes[j]) > 3)
                     continue;
                 if (contentSimilarity(a, b) < 0.82)
                     continue;
@@ -139,96 +135,5 @@ export class Consolidator {
         }
         return pairs;
     }
-    async writeDigests(shard, llm, maxCalls, report) {
-        const { records } = await this.store.readShard(shard);
-        const active = records.filter((record) => record.status === "active");
-        if (active.length === 0)
-            return [];
-        const groups = new Map();
-        for (const record of active) {
-            const key = record.category ?? record.tags[0] ?? record.type;
-            const list = groups.get(key) ?? [];
-            list.push(record);
-            groups.set(key, list);
-        }
-        const asset = resolvePrompt(this.store.home, "consolidate-digest", DEFAULT_CONSOLIDATE_PROMPT);
-        const written = [];
-        for (const [topic, group] of [...groups.entries()].slice(0, maxCalls)) {
-            const memoriesBlock = group
-                .slice(0, 12)
-                .map((r) => [
-                `### [${r.id}] (${r.type}) valid_from=${new Date(r.validFrom).toISOString().slice(0, 10)}`,
-                `title: ${r.title}`,
-                `description: ${r.description}`,
-                `content:`,
-                r.content.slice(0, 800),
-            ].join("\n"))
-                .join("\n\n");
-            const legacyPrompt = [
-                `Shard: ${shard.name}`,
-                `Topic: ${topic}`,
-                "",
-                "Existing memory excerpts:",
-                group
-                    .slice(0, 12)
-                    .map((r) => `### ${r.title}\n${r.content.slice(0, 1200)}`)
-                    .join("\n\n"),
-            ].join("\n");
-            const prompt = asset.user
-                ? fillPrompt(asset.user, { topic, memories: memoriesBlock })
-                : legacyPrompt;
-            const request = {
-                system: asset.system,
-                prompt,
-                temperature: 0,
-                maxTokens: 2000,
-            };
-            let parsed;
-            try {
-                const response = await llm(request);
-                report.llmCalls++;
-                const start = response.text.indexOf("{");
-                const end = response.text.lastIndexOf("}");
-                if (start < 0 || end <= start)
-                    continue;
-                parsed = JSON.parse(response.text.slice(start, end + 1));
-            }
-            catch {
-                continue;
-            }
-            const digest = parsed.digest;
-            if (!digest || !digest.content)
-                continue;
-            const slug = topic.replace(/[^A-Za-z0-9\u4e00-\u9fff_-]+/g, "-").slice(0, 60) || "digest";
-            const file = join(this.store.digestDir(shard), `${slugifyFile(slug)}.md`);
-            await fs.mkdir(this.store.digestDir(shard), { recursive: true });
-            const body = [
-                "---",
-                "schema: 1",
-                `title: ${JSON.stringify(digest.title ?? topic)}`,
-                `updated: ${this.now()}`,
-                `sources: ${JSON.stringify(digest.sources ?? [])}`,
-                "---",
-                "",
-                `# ${digest.title ?? topic}`,
-                "",
-                digest.content,
-                "",
-            ].join("\n");
-            await fs.writeFile(file, body, "utf8");
-            written.push(file);
-            await this.store.audit({
-                ts: this.now(),
-                kind: "digest",
-                shard: shard.name,
-                topic,
-                sources: digest.sources ?? [],
-            });
-        }
-        return written;
-    }
-}
-function slugifyFile(input) {
-    return input.replace(/[\\/:*?"<>|\s]+/g, "-").replace(/^-+|-+$/g, "") || "digest";
 }
 //# sourceMappingURL=consolidate.js.map

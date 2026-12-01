@@ -9,7 +9,7 @@
  */
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
-import { DEFAULT_FIELDS } from "./text.js";
+import { DEFAULT_BM25, DEFAULT_FIELDS } from "./text.js";
 import { readJson } from "./util.js";
 export const DEFAULT_BUDGET = {
     injectTokens: 1200,
@@ -20,9 +20,21 @@ export const DEFAULT_BUDGET = {
     maxPinnedProfile: 8,
 };
 export const ABSTAIN_LEX_DEFAULT = 0.83;
+// Persist source, version and signature together. Change the signature/version when
+// the token bag, field provenance or scoring semantics change, not per corpus.
+function profile(sourceType, bag, k1 = DEFAULT_BM25.k1) {
+    const version = 1, b = DEFAULT_BM25.b;
+    return Object.freeze({ sourceType, version, k1, b,
+        signature: `harnmem/bm25f/${sourceType}/v${version}/${bag}/k${k1}b${b}` });
+}
+export const LEXICAL_PROFILES = Object.freeze({
+    authored_note: profile('authored_note', 'han-bi-ascii-ident-title-desc-alias-body-unit-full-noexp'),
+    raw_dialogue_round: profile('raw_dialogue_round', 'han-uni-bi-ascii-author-fields', 1.5),
+    transcript_chunk: profile('transcript_chunk', 'han-bi-ascii-stop-author-fields'),
+});
 export const DEFAULT_RETRIEVAL = {
-    k1: 1.2,
-    b: 0.75,
+    k1: LEXICAL_PROFILES.authored_note.k1,
+    b: LEXICAL_PROFILES.authored_note.b,
     weights: { lex: 1.0, imp: 0.15, conf: 0.1, rec: 0.12, use: 0.08, pin: 0.25, link: 0.3, stale: 0.3 },
     decayPerHour: 0.995,
     mmrLambda: 0.7,
