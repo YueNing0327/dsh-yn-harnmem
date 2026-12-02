@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 from bench22.systems import Gateway, Retrieval, System, Unavailable
-from harnmem_ornn22 import _CoreWorker
+from harnmem_ornn22 import _CoreWorker, _PythonBM25
 
 MODEL = 'deepseek-v4.1-flash'
 GAP_SECONDS = 45 * 60
@@ -86,6 +86,44 @@ def extract(gateway, rows):
     return notes
 
 
+class _FallbackIndex:
+    """Stdlib BM25 with the worker's call() protocol, used only when Node.js is unavailable."""
+
+    def __init__(self):
+        self.index = _PythonBM25()
+        self.size = 0
+
+    def call(self, payload):
+        op = payload.get('op')
+        if op == 'add':
+            self.index.add(str(payload.get('body') or ''))
+            self.size += 1
+            return {'size': self.size}
+        if op == 'search':
+            query = str(payload.get('query') or '')
+            return self.index.search(query, payload.get('limit') or self.size)
+        if op == 'truncate':
+            self.index.truncate(int(payload.get('length') or 0))
+            self.size = int(payload.get('length') or 0)
+            return {'size': self.size}
+        if op == 'size':
+            return {'size': self.size}
+        raise RuntimeError('unknown operation')
+
+    def close(self):
+        pass
+
+
+def open_index():
+    """Prefer the vendored core worker; degrade to stdlib BM25 when Node.js is missing."""
+    try:
+        worker = _CoreWorker()
+    except (RuntimeError, OSError):  # raised only when the Node.js executable cannot be started
+        return _FallbackIndex()
+    worker.call({'op': 'size'})
+    return worker
+
+
 class HarnMemNotesOnline(System):
     name = 'harnmem-notes-online'
     budget = 2500
@@ -102,7 +140,7 @@ class HarnMemNotesOnline(System):
         self.open_at = 0
         self.tail = False
         self.lock = threading.Lock()
-        self.worker = _CoreWorker()
+        self.worker = open_index()
         self.publisher = ThreadPoolExecutor(max_workers=1)
 
     def _publish(self, future, release):
@@ -149,7 +187,7 @@ class HarnMemNotesOnline(System):
             if len(prefix) == len(self.notes):
                 return prefix, self.worker.call({'op':'search','query':question,'limit':len(prefix)})
         # Rare historical lookup: future notes must not influence even BM25 statistics.
-        worker = _CoreWorker()
+        worker = open_index()
         try:
             for j, (_, _, _, title, content) in enumerate(prefix):
                 worker.call({'op':'add','id':j,'body':title+'\n'+content})
