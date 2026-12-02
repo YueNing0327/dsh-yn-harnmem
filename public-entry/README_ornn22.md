@@ -6,7 +6,7 @@ The submitted entry extracts notes online from ingested turns and searches them 
 
 - Python 3.10+ with the official harness dependencies already installed; the adapter itself uses only the standard library.
 - Node.js >=22.15 on PATH, or set `HMEM_NODE` to a compatible executable. The resident worker uses JSON Lines over stdin/stdout, makes no network requests, and needs no npm install.
-- Node.js is optional. If the interpreter cannot be started, the adapter falls back to a standard-library BM25 index built into `adapter/harnmem_ornn22.py`. The fallback produces the same ranking as the vendored core on the same documents; no environment variable enables or disables it.
+- Node.js is optional. If the interpreter cannot be started, the adapter falls back to a standard-library BM25 index built into `adapter/harnmem_ornn22.py`; no environment variable enables or disables it. On the 2.2 dev histories both backends return identical rankings (M01: first 2500 turns x 30 questions; M02: all 5413 turns x 80 questions, identical top-20 and identical top-5). The fallback is slower per query on long histories (about 14 ms vs 3.4 ms over 5413 turns) and does not change the memory text returned.
 - The vendored `@harnmem/core` version 0.4.55-r2r3.13 declares zero runtime dependencies.
 - The evaluator supplies the release data and `OPENAI_BASE_URL`. Only the official gateway is used. The model list is `deepseek-v4.1-flash`: the adapter uses it for online extraction (`X-Bench-Phase: ingest`); the official harness uses it for answering and judging. There are no embedding or reranking models and no provider credentials in the adapter.
 
