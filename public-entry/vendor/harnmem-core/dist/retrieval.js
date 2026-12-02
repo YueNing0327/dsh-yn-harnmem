@@ -1,0 +1,678 @@
+import { bm25TermScore, compareLexical, lexicalEvidence, lexicalProfile, sourceTermBag } from './lexical-source.js';
+import { committedView } from './committed-view.js';
+import { sensitiveText } from './record-policy.js';
+import { poolOf } from './pool.js';
+import {appendShadowRows} from './shadow-log.js';
+import { join } from "node:path";
+import { ABSTAIN_LEX_DEFAULT, budgetOf, retrievalOf } from "./config.js";
+import { extractSnippet, parseTimeExpression } from "./text.js";
+import { isStale } from "./lifecycle.js";
+import { clamp, estimateTokens } from "./util.js";
+import { hotBudgetCaps, layoutAuditRows } from "./hot-coverage.js";
+import { admitIndexHealth, indexHealthIssues } from "./index-health.js";
+import { sharedRecords, sharedIndex } from './shared-layer.js';
+const HOUR = 3600000;
+const AUTHORED = lexicalProfile('authored_note');
+const aliasKey = value => value.normalize('NFKC').trim().toLowerCase();
+const matchesAlias = (row, key) => row.aliases?.some(alias => aliasKey(alias) === key);
+// Index metadata and source bytes must belong to the *selected* physical shard.
+// Never derive a filesystem location from a record's self-reported scope/project.
+function inShard(row, shard) {
+    return row && row.scope === shard.scope && (shard.scope !== 'project' || row.project === shard.project);
+}
+// Only reconsider a legacy refusal. Overlapping Han bigrams need a wider match
+// than space-delimited words. Never pool isolated hits across documents.
+const HAN_BIGRAM = /^\p{Script=Han}{2}$/u;
+// Avoid treating overlapping pronoun, particle and question-frame pairs as topic evidence.
+const HAN_FRAME_CHAR = /[我你他她它的是了在过有个吗呢么怎哪什些多少请为把给与和及到来去从做能该要将会这那]/u;
+function hasLocalEvidence(baseTerms, picked, corpus) {
+    if (!picked.length) return false;
+    const words = baseTerms.filter(term => !/^\d+$/.test(term));
+    const han = words.some(term => /\p{Script=Han}/u.test(term));
+    for (const {index, docIdx} of picked.slice(0, 5)) {
+        let hits = 0, distinctive = 0, recurring = false, topicalPair = false;
+        for (const word of words) {
+            const posts = index.postings.get(word);
+            if (!posts?.has(docIdx)) continue;
+            hits++;
+            const df = corpus.df.get(word);
+            if (han && df * 3 >= corpus.size && HAN_BIGRAM.test(word) && !HAN_FRAME_CHAR.test(word)) topicalPair = true;
+            if (df * 2 <= corpus.size) distinctive++;
+            if (df * 4 >= 3 * corpus.size) recurring = true;
+        }
+        // Repeated query vocabulary supports a topic even when conversational framing
+        // pads a Chinese question with unmatched bigrams. Require local co-occurrence.
+        if (hits >= 3 && topicalPair) return true;
+        if (han ? hits >= 3 && hits * 3 >= words.length && (hits >= 4 || recurring)
+                : hits >= 2 && hits * 4 >= words.length && (distinctive >= 2 || (hits >= 4 && hits * 2 >= words.length))) return true;
+    }
+    return false;
+}
+export class Retriever {
+    deps;
+    pendingUsage = new Map();
+    constructor(deps) {
+        this.deps = deps;
+    }
+    setConfig(config) {
+        this.deps.config = config;
+    }
+    now() {
+        return (this.deps.config.now ?? Date.now)();
+    }
+    pendingUsageUpdates() {
+        return this.pendingUsage;
+    }
+    resetUsage() {
+        this.pendingUsage = new Map();
+    }
+    shards(opts = {}) {
+        const scope = opts.scope ?? "all";
+        const project = this.deps.config.sharedDir ? this.deps.getProjectId() : opts.project ?? this.deps.getProjectId();
+        const out = [];
+        if (scope === "all" || scope === "user")
+            out.push({ scope: "user", name: "user" });
+        if ((scope === "all" || scope === "project") && project)
+            out.push({ scope: "project", project, name: project });
+        return out;
+    }
+    // Authored notes use the pilot tokenizer on the literal query, with no expansion.
+    // Record aliases are indexed as first-class text, not navigation boosts.
+    isEligible(doc, opts) {
+        if (doc.status === "dropped")
+            return false;
+        const allowedStatus = opts.includeArchived
+            ? doc.status !== "dropped"
+            : opts.includeSuperseded || opts.asOf !== undefined
+                ? doc.status === "active" || doc.status === "superseded"
+                : doc.status === "active";
+        if (!allowedStatus)
+            return false;
+        if (opts.asOf !== undefined) {
+            if (doc.validFrom > opts.asOf)
+                return false;
+            // "Valid at instant T" = validFrom <= T and not yet ended: a record is
+            // EXCLUDED only when its validity had already ended by asOf. Excluding
+            // on validTo > asOf (the old form) dropped exactly the records that
+            // were still valid at asOf and kept expired ones.
+            if (doc.validTo !== null && doc.validTo <= opts.asOf)
+                return false;
+        }
+        if (opts.entity && !doc.entities.some((e) => e.toLowerCase().includes(opts.entity)))
+            return false;
+        if (opts.timeWindow) {
+            const anchor = doc.lastUsed || doc.updated || doc.created;
+            if (anchor < opts.timeWindow.from || anchor > opts.timeWindow.to)
+                return false;
+        }
+        return true;
+    }
+    /** Diagnostics (including the old 0..1 refusal signal) never sort candidates. */
+    scoreParts(doc, evidence, maxEvidence, now) {
+        const config = this.deps.config;
+        const retrieval = retrievalOf(config);
+        const anchor = doc.lastUsed || doc.updated || doc.created;
+        const hours = Math.max(0, (now - anchor) / HOUR);
+        const lex = (evidence / maxEvidence) * (evidence / (evidence + 2));
+        return {
+            lex,
+            imp: clamp(doc.importance / 10, 0, 1),
+            conf: clamp(doc.confidence, 0, 1),
+            rec: Math.pow(retrieval.decayPerHour, hours),
+            use: clamp(Math.log1p(doc.usedCount) / Math.log1p(20), 0, 1),
+            pin: doc.pinned ? 1 : 0,
+            link: 0,
+            stale: isStale(fakeRecord(doc), now, config) ? 1 : 0,
+            total: evidence,
+        };
+    }
+    /** Build the query's legal whole corpus, then score only its matching postings.
+     * DF, N and avgdl all use exactly this deduplicated scope/snapshot. No shard-local
+     * scores are combined, and the query path never tokenizes private record bodies. */
+    rankAuthored(layers, terms, eligible) {
+        const entries = new Map(), df = new Map();
+        let length = 0;
+        const byShard = layers.map(({index, shard}) => {
+            if (index.lexicalProfile?.signature !== AUTHORED.signature || index.lexicalProfile.version !== AUTHORED.version)
+                throw Error('incompatible authored lexical index');
+            const rows = new Array(index.docs.length);
+            for (const [docIdx, doc] of index.docs.entries()) {
+                if (!inShard(doc, shard) || !this.isEligible(doc, eligible) || entries.has(doc.id)) continue;
+                const candidate = {id:doc.id, doc, score:0, ordinal:entries.size, updated:doc.updated,
+                    created:doc.created, shard, index, docIdx};
+                entries.set(doc.id, candidate);
+                rows[docIdx] = candidate;
+                length += index.docLens[docIdx];
+            }
+            return rows;
+        });
+        const size = entries.size, avg = size ? length / size : 0;
+        for (const term of terms) {
+            const matches = [];
+            for (const [i, {index}] of layers.entries()) {
+                const postings = index.postings.get(term);
+                if (!postings) continue;
+                for (const [docIdx, tf] of postings) {
+                    const c = byShard[i][docIdx];
+                    if (c) matches.push([c, tf]);
+                }
+            }
+            df.set(term, matches.length);
+            for (const [c, tf] of matches)
+                c.score += bm25TermScore(AUTHORED, tf, matches.length, size, c.index.docLens[c.docIdx], avg);
+        }
+        const candidates = [];
+        for (const c of entries.values()) {
+            c.score = lexicalEvidence(c.score, c.score);
+            if (c.score > 0) candidates.push(c);
+        }
+        candidates.sort(compareLexical);
+        return {entries, size, df, candidates};
+    }
+    /** Exact legacy aliases are navigation only. Resolve in the same actual shard,
+     * verifying committed source, intermediate and target rows; a hidden/missing
+     * link never grants visibility. List distinct legal endpoints rather than pick one. */
+    async aliasNavigation(layers, corpus, query, eligible, opts, now) {
+        if (!query || eligible.asOf !== undefined || opts.includeHistory || opts.includeArchived) return null;
+        const key = aliasKey(query), ids = new Set();
+        const history = {...eligible, includeSuperseded:true};
+        for (const {index, shard, records} of layers) {
+            const visible = doc => inShard(doc, shard) && this.isEligible(doc, history) &&
+                (opts.includeSensitive === true || !doc.sensitive) && doc.validFrom <= now;
+            for (const old of index.docs) {
+                if (old.status !== 'superseded' || !old.supersededBy || !matchesAlias(old, key) || !visible(old)) continue;
+                let doc = old;
+                const seen = new Set();
+                while (doc && !seen.has(doc.id) && visible(doc)) {
+                    seen.add(doc.id);
+                    const r = records ? records.get(doc.id) : await this.deps.store.readRecord(shard, doc.id);
+                    if (!visible(r) || r.id !== doc.id || r.status !== doc.status ||
+                        r.validFrom !== doc.validFrom || r.validTo !== doc.validTo || r.supersededBy !== doc.supersededBy ||
+                        (doc === old && !matchesAlias(r, key))) break;
+                    if (doc.status === 'active') {
+                        if (!doc.supersededBy && (doc.validTo == null || doc.validTo > now) &&
+                            corpus.entries.get(doc.id)?.doc === doc) ids.add(doc.id);
+                        break;
+                    }
+                    if (doc.status !== 'superseded' || !doc.supersededBy) break;
+                    doc = index.docs[index.byId.get(doc.supersededBy)];
+                }
+            }
+        }
+        return ids.size ? {kind:'exact-alias', ids:[...ids].sort()} : null;
+    }
+    async search(opts) {
+        const started = Date.now();
+        const config = this.deps.config;
+        const retrieval = retrievalOf(config);
+        const now = this.now();
+        const query = (opts.query ?? "").trim();
+        const limit = clamp(opts.limit ?? 8, 1, 50);
+        const asOf = opts.asOf === undefined
+            ? undefined
+            : typeof opts.asOf === "number"
+                ? opts.asOf
+                : parseAsOfSafe(opts.asOf, now);
+        // Quoted text is evidence to match, not a date constraint.
+        const literalWindow = parseTimeExpression(query, now);
+        const timeWindow = literalWindow && /[“「『‘"']/.test(query)
+            ? parseTimeExpression(query.replace(/“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"\n]*"|(?<![A-Za-z0-9])'(?:[^'\n]|(?<=[A-Za-z])'(?=[A-Za-z]))*'(?![A-Za-z0-9])/gu, ' '), now)
+            : literalWindow;
+        const terms = [...sourceTermBag('authored_note', {body:query}).tf.keys()];
+        const shards = this.shards(opts);
+        const layers = [];
+        for (const shard of shards) layers.push({shard, index:await this.deps.index.get(shard)});
+        const overlay = sharedRecords(config.sharedDir);
+        if (overlay.length) layers.push({shard:{scope:'shared', name:'shared'}, index:sharedIndex(overlay, config),
+            records:new Map(overlay.map(r => [r.id, r]))});
+        const eligible = {asOf, includeSuperseded:Boolean(opts.includeHistory || asOf !== undefined),
+            includeArchived:Boolean(opts.includeArchived), timeWindow, entity:opts.entity?.toLowerCase()};
+        let corpus = this.rankAuthored(layers, terms, eligible);
+        // Relax only the implicit window: scope, status, entity, and asOf still apply.
+        if (timeWindow && corpus.candidates.length === 0) {
+            eligible.timeWindow = null;
+            corpus = this.rankAuthored(layers, terms, eligible);
+        }
+        const candidates = corpus.candidates;
+        const navigation = await this.aliasNavigation(layers, corpus, query, eligible, opts, now);
+        const topK = candidates.slice(0, limit);
+        const rankedIds = topK.map(({id, score}) => ({id, score, zeroEvidence:false}));
+        for (const c of candidates.slice(0, Math.max(topK.length, config.shadow === true ? 10 : 0)))
+            c.parts = this.scoreParts(c.doc, c.score, candidates[0].score, now);
+        const budget = budgetOf(config).searchTokens;
+        const picked = [];
+        let tokens = 0;
+        for (const candidate of topK) {
+            const cost = this.renderHitCost(candidate);
+            if (picked.length > 0 && tokens + cost > budget)
+                break;
+            picked.push(candidate);
+            tokens += cost;
+        }
+        const abstained = this.shouldAbstain(terms, picked, query, retrieval.abstainLex) &&
+            (retrieval.abstainLex !== ABSTAIN_LEX_DEFAULT || !hasLocalEvidence(terms, picked, corpus));
+        if (config.shadow === true) {
+            // Keep the reference threshold fixed when the live threshold is tuned.
+            const wouldAbstain = this.shouldAbstain(terms, picked, query, ABSTAIN_LEX_DEFAULT);
+            await this.#writeShadow(query, candidates.slice(0,10), abstained, wouldAbstain, now, opts);
+        }
+        // Keep the legacy rendered material and confidence decision separate from
+        // the unrounded, pre-budget IDs. Navigation alone is not answer evidence.
+        const results = [];
+        for (const candidate of picked) {
+            const shard = candidate.shard;
+            const record = shard.scope === 'shared' ? layers.at(-1).records.get(candidate.id) :
+                await this.deps.store.readRecord(shard, candidate.id);
+            if (!inShard(record, shard) || record.id !== candidate.id || record.status !== candidate.doc.status) continue;
+            const sensitive = candidate.doc.sensitive === true || record?.sensitive === true;
+            if (sensitive && opts.includeSensitive !== true) {
+                results.push({id: candidate.doc.id, title: sensitiveText(candidate.doc.title) ? "[敏感标题]" : candidate.doc.title, sensitive: true});
+                continue;
+            }
+            const snippet = extractSnippet(record.content, 400);
+            results.push({
+                id: candidate.doc.id,
+                type: candidate.doc.type,
+                category: candidate.doc.category,
+                scope: candidate.doc.scope,
+                project: candidate.doc.project,
+                title: candidate.doc.title,
+                description: candidate.doc.description,
+                snippet,
+                ...(opts.includeContent === true && record ? { content: record.content } : {}),
+                ...(sensitive ? {sensitive: true} : {}),
+                score: Number(candidate.score.toFixed(4)),
+                status: candidate.doc.status,
+                pool: poolOf(record ?? candidate.doc),
+                pinned: candidate.doc.pinned,
+                historical: candidate.doc.status !== "active",
+                updated: candidate.doc.updated,
+                parts: opts.debug ? candidate.parts : undefined,
+            });
+            if (!abstained && !config.readOnly && shard.scope !== 'shared') this.noteUsage(candidate.doc.id, candidate.doc.usedCount, now);
+        }
+        const result = {
+            query,
+            total: candidates.length,
+            retrieval: rankedIds,
+            zeroEvidence: [],
+            navigation,
+            results,
+            abstained,
+            lowConfidence: abstained && results.length > 0,
+            debug: opts.debug
+                ? { candidateCount: candidates.length, truncated: [], elapsedMs: Date.now() - started, shards: shards.map((s) => s.name) }
+                : undefined,
+        };
+        // Preserve the .8 JSON shape without serializing possibly sensitive bodies twice.
+        return Object.defineProperty(result, 'hits', {value:results, enumerable:false});
+    }
+    async #writeShadow(query, ranked, abstained, wouldAbstain, now, opts) {
+        const top = ranked[0];
+        if(this.deps.config.readOnly) return;
+        const { baseHome } = this.deps.config;
+        const project = this.deps.getProjectId();
+        if (!baseHome || !project || !/^[a-z0-9_-][a-z0-9._-]*$/i.test(project) || project.endsWith('.')) return;
+        const state = join(baseHome, 'ws', project, 'state');
+        try {
+            const literal = query.normalize('NFKC').toLowerCase();
+            const top10 = ranked.map(c=>({id:c.doc.id,score:c.score}));
+            const row = {kind:'search', session:this.deps.config.sessionId??null, seq:opts.shadowSeq??null,
+                observation:opts.shadowObservation??null, top1:top10[0]??null, top10, status:'unknown',
+                queryTruncated:Array.from(query).length>200, literalAlias:(top?.doc.aliases??[]).some(a=>a.trim() && literal.includes(a.normalize('NFKC').trim().toLowerCase())), ts: new Date(now).toISOString(), query: Array.from(query).slice(0, 200).join(''),
+                topId: top?.doc.id ?? null, lex: top?.parts.lex ?? null, pin: top?.parts.pin ?? null,
+                link: top?.parts.link ?? null, abstained, wouldAbstain };
+            await appendShadowRows(join(state,'router-shadow.jsonl'),[row]);
+            opts.onShadow?.(row);
+        } catch {
+            // Telemetry is best effort; filesystem errors must not change search results.
+        }
+    }
+    shouldAbstain(terms, picked, query, threshold) {
+        if (!query)
+            return false;
+        if (terms.length === 0)
+            return true;
+        const top = picked[0];
+        if (!top)
+            return true;
+        return top.parts.lex < threshold;
+    }
+    renderHitCost(candidate) {
+        const line = `- [${candidate.doc.type}] ${candidate.doc.title} — ${candidate.doc.description}`;
+        return estimateTokens(line) + 20;
+    }
+    noteUsage(id, usedCount, now) {
+        this.pendingUsage.set(id, { lastUsed: now, usedCount: usedCount + 1 });
+    }
+    /** Read one memory (optionally as-of a historical time). */
+    async read(id, opts = {}) {
+        const shard = await this.findShardFor(id);
+        if (!shard) {
+            const records = sharedRecords(this.deps.config.sharedDir);
+            const record = records.find(r=>r.id === id);
+            if (record) return {record, backlinks:sharedIndex(records,this.deps.config).backlinks(id)};
+            return null;
+        }
+        let record = await this.deps.store.readRecord(shard, id);
+        if (!record)
+            return null;
+        const index = await this.deps.index.get(shard);
+        const result = { record, backlinks: index.backlinks(id) };
+        if (opts.includeHistory) {
+            const chain = [];
+            let cursor = record;
+            const seen = new Set();
+            while (cursor && !seen.has(cursor.id)) {
+                seen.add(cursor.id);
+                chain.push(cursor);
+                if (!cursor.supersededBy)
+                    break;
+                const next = await this.deps.store.findRecord(cursor.supersededBy);
+                cursor = next ? next.record : null;
+            }
+            result.history = chain;
+        }
+        if (opts.asOf !== undefined) {
+            const asOf = typeof opts.asOf === "number" ? opts.asOf : parseAsOfSafe(opts.asOf, this.now());
+            let bestVersion = null;
+            for (const scanShard of await this.deps.store.listShards()) {
+                const { records } = await this.deps.store.readShard(scanShard);
+                for (const candidate of records) {
+                    const related = candidate.id === id || candidate.supersededBy === id || record.supersedes.includes(candidate.id);
+                    if (!related)
+                        continue;
+                    if (candidate.validFrom > asOf)
+                        continue;
+                    if (candidate.validTo !== null && candidate.validTo <= asOf)
+                        continue;
+                    if (!bestVersion || candidate.validFrom > bestVersion.validFrom)
+                        bestVersion = candidate;
+                }
+            }
+            if (bestVersion)
+                result.record = bestVersion;
+            else
+                result.record = { ...record, status: "archived" };
+        }
+        return result;
+    }
+    async findShardFor(id) {
+        const project = this.deps.getProjectId();
+        const ordered = project
+            ? [{ scope: "project", project, name: project }, { scope: "user", name: "user" }]
+            : [{ scope: "user", name: "user" }];
+        for (const shard of ordered) {
+            if (await this.deps.store.readRecord(shard, id))
+                return shard;
+        }
+        for (const shard of await this.deps.store.listShards()) {
+            if (await this.deps.store.readRecord(shard, id))
+                return shard;
+        }
+        return null;
+    }
+    /**
+     * Build the injected markdown block. Deterministic given (store, config,
+     * project, now-second): the adapter caches it to keep the prompt prefix
+     * byte-stable between turns.
+     */
+    async buildContext(reason = "session_start") {
+        const config = this.deps.config;
+        const now = this.now();
+        const budgetConfig = budgetOf(config);
+        const shards = this.shards();
+        const indexes = [];
+        for (const shard of shards)
+            indexes.push(await this.deps.index.get(shard, { applyUsage: false }));
+        const docs = indexes.flatMap((index) => index.docs).concat(sharedRecords(config.sharedDir));
+        const digests = [];
+        for (const shard of shards) {
+            for (const digest of await this.deps.store.listDigests(shard)) {
+                digests.push(digest);
+            }
+        }
+        const layout = layoutHotContext(docs, digests, {
+            now,
+            budgetTokens: budgetConfig.injectTokens,
+            ...budgetConfig, toolPrefix: config.toolPrefix,
+            hotEntries: budgetConfig.hotEntries,
+            decayPerHour: retrievalOf(config).decayPerHour,
+        });
+        // Index health (S4). Cheap tier each render; the deep scan and the
+        // id-existence probes are throttled per home, and the rows are only
+        // appended when the finding changes (see index-health.js).
+        let health = [];
+        try {
+            const raw = await indexHealthIssues({
+                home: this.deps.store.home, store: this.deps.store, shards, indexes, docs, now,
+                isKnownOutside: id => this.findShardFor(id).then(Boolean),
+            });
+            health = admitIndexHealth(raw, { home: this.deps.store.home, now });
+        } catch { health = []; }
+        // Structured dream-scheduler symptoms + one coverage row per render
+        // (first row = the historical sensitive_block line). Read-only and
+        // viewer sessions still record sensitive_block ids: those ids never
+        // become readable memory in this session, and the scheduler needs the
+        // symptom; every row carries ids/counts only, never a body.
+        // store.audit refuses to write in read-only mode, so gate first.
+        const writable = !this.deps.config.readOnly && !committedView(this.deps.store).active;
+        for (const row of layoutAuditRows(layout, {ts: now, reason, extraIssues: health})) {
+            if (!writable) break;
+            try { await this.deps.store.audit(row); } catch { /* audit is best effort */ }
+        }
+        const diagnostics = layout.issues.length ? {issues: layout.issues} : {};
+        if (!layout.hasContent) {
+            return { text: "", ruleBytes:0, ruleCandidates:layout.ruleCandidates, warnings: layout.warnings, earliestValidTo: layout.earliestValidTo, reason, snapshotAt: now, ids: [], tokensEstimate: 0, ...diagnostics };
+        }
+        const text = renderContextText(layout.sections, contextFooter(config.toolPrefix));
+        return { text, ruleBytes:layout.ruleBytes, ruleCandidates:layout.ruleCandidates, warnings: layout.warnings, earliestValidTo: layout.earliestValidTo, reason, snapshotAt: now, ids: layout.ids, tokensEstimate: layout.tokensEstimate, ...diagnostics };
+    }
+}
+export const CONTEXT_HEADER = "## HarnMem memory (cross-harness; stable snapshot)";
+/**
+ * Build the injected SSOT footer for a tool-name prefix. Adapters register
+ * tools under different prefixes (pi/omp/dsh default to "harnmem_", the MCP
+ * servers to "harnmem_", third-party integrations to anything); the footer
+ * must name the search tool exactly as the model sees it. The empty string is
+ * a valid prefix (tools registered without one, e.g. plain `search`); invalid
+ * values fall back to the historical "memory_" default so output stays
+ * deterministic.
+ */
+export function contextFooter(toolPrefix) {
+    const prefix = toolPrefix === "" || (typeof toolPrefix === "string" && /^[A-Za-z][A-Za-z0-9_]*$/.test(toolPrefix))
+        ? toolPrefix
+        : "memory_";
+    return `<!-- SSOT: ~/.harnmem. Use ${prefix}search for details; never invent memory ids. Snapshot refreshes on session start, after memory writes and at day rollover. -->`;
+}
+/** Footer for the default "memory_" tool names (kept for backward compatibility). */
+export const CONTEXT_FOOTER = contextFooter();
+/**
+ * Deterministic hot-index layout shared by the async engine path and the
+ * synchronous cold-start fallback (see `hot-context.ts`). Pure function: given
+ * the same docs/digests/options it renders identical bytes, which keeps the
+ * injected block byte-stable across harness restarts.
+ */
+export function layoutHotContext(docs, digests, options) {
+    const {now, budgetTokens, hotEntries, decayPerHour} = options;
+    const legacy = options.legacyPinnedCap ?? (options.maxPinnedRule == null && options.maxPinnedProfile == null ? options.maxPinned : undefined);
+    const caps = [Math.max(3, options.maxPinnedRule ?? 10), Math.max(3, options.maxPinnedProfile ?? 8)];
+    const names = ['规矩','画像'];
+    const budgetCaps = hotBudgetCaps(budgetTokens);
+    // Structured layout issues, flushed to audit rows after allocation. Public
+    // `warnings` strings stay as they were; these carry (code, id, scope).
+    const issues = [];
+    const note = (code, id, extra) => issues.push({code, id, ...extra});
+    const known = new Set(docs.map(d => d.id));
+    const sensitive = new Set(docs.filter(d => d.sensitive === true || sensitiveText(d)).map(d => d.id));
+    const blocked = new Set(), privacyWarnings = new Set(), seen = new Set();
+    // Structured counterparts of the privacy warnings (see hot-coverage.ts): ids
+    // only, no titles/bodies, so the audit row can never carry sensitive text.
+    const expiredDocs = [], missingSensitiveDocs = [];
+    // Exclude by id before counting either pool (including duplicate index entries).
+    const active = docs.filter(doc => {
+        if (doc.status !== 'active') return false;
+        if (sensitive.has(doc.id)) { blocked.add(doc.id); return false; }
+        if (doc.validTo != null && doc.validTo <= now) {
+            privacyWarnings.add('validTo_expired:' + doc.id);
+            expiredDocs.push({ id: doc.id, scope: doc.scope, validTo: doc.validTo });
+            return false;
+        }
+        if (doc.sensitive === undefined) { privacyWarnings.add('sensitive_missing: ' + doc.id); missingSensitiveDocs.push({ id: doc.id, scope: doc.scope }); }
+        // Keep the first eligible shard copy (local indexes precede shared).
+        if (seen.has(doc.id)) return false;
+        seen.add(doc.id);
+        return true;
+    });
+    const eligible = new Set(active.map(doc => doc.id));
+    const earliestValidTo = active.reduce((first,doc) => doc.validTo != null && (first == null || doc.validTo < first) ? doc.validTo : first, null);
+    const tie = (a,b) => b.updated - a.updated || a.id.localeCompare(b.id);
+    const pinOrder = (a,b) => b.importance - a.importance || tie(a,b);
+    const pools = ['rule','profile'].map(key => active.filter(d => d.pinned && poolOf(d) === key).sort(pinOrder));
+    const quotas = caps.map((cap,i) => cap + Math.max(0, Math.min(2,pools[i].length-cap,caps[1-i]-pools[1-i].length)));
+    const selected = [[],[],[]], lines = [[],[],[]], warnings = [];
+    const headings = ['### 规矩','### 画像','### 其余'];
+    const footer = contextFooter(options.toolPrefix);
+    const sections = () => headings.flatMap((h,i) => [h,...lines[i]]);
+    const empty = renderContextText(headings,footer);
+    let bytes = Buffer.byteLength(empty), tokens = estimateTokens(empty), count = 0;
+    const row = d => '- ' + (d.pinned ? '📌 ' : '') + (d.scope === 'shared' ? '[shared] ' : '') + '['+d.type+'] '+d.title+' — '+d.description;
+    // Charge framing once. Digest and ordinary profile lines share the profile allowance.
+    let ruleBytes = Buffer.byteLength(headings[0]+'\n');
+    let profileBytes = bytes-ruleBytes;
+    const rankedRules = active.filter(d=>poolOf(d)==='rule').sort(pinOrder);
+    function addLine(i,line) {
+        const b = Buffer.byteLength(line)+1, t = estimateTokens('\n'+line);
+        if (i===0 ? ruleBytes+b>4096 : profileBytes+b>6144) return false;
+        if (bytes+b > Math.min(10240, Math.floor(budgetTokens*5.2)) || tokens+t > budgetTokens) return false;
+        if(i===0)ruleBytes+=b;else profileBytes+=b;
+        bytes += b; tokens += t; lines[i].push(line); return true;
+    }
+    function add(i,d) {
+        if (!addLine(i,row(d))) return false;
+        selected[i].push(d.id); count++; return true;
+    }
+    const positions = [0,0], pinnedLimit = Math.min(legacy ?? Infinity,hotEntries);
+    function next(i,limit) {
+        if (selected[i].length >= limit || count >= pinnedLimit) return false;
+        while (positions[i] < pools[i].length) if (add(i,pools[i][positions[i]++])) return true;
+        return false;
+    }
+    // Allocate the first three in rounds so one pool cannot consume the other's floor.
+    for (let n=1;n<=3;n++) for (let i=0;i<2;i++) next(i,n);
+    // Meet own allocations before any borrowing. No rejected pin enters the ordinary queue.
+    for (const limits of [caps,quotas]) {
+        while (count < pinnedLimit) {
+            const available = [0,1].filter(i => selected[i].length < limits[i] && positions[i] < pools[i].length);
+            if (!available.length) break;
+            available.sort((i,j) => pinOrder(pools[i][positions[i]],pools[j][positions[j]]));
+            next(available[0],limits[available[0]]);
+        }
+    }
+    const pinTotal = pools[0].length+pools[1].length;
+    if (pinTotal > caps[0]+caps[1]) warnings.push('置顶总数 '+pinTotal+' 超过两池上限之和 '+(caps[0]+caps[1]));
+    for (const [i,group] of pools.entries()) {
+        const admitted = new Set(selected[i]), dropped = group.filter(d=>!admitted.has(d.id));
+        const overflow = Math.max(0,group.length-caps[i]), borrowed = Math.max(0,admitted.size-caps[i]);
+        if (overflow || dropped.length) warnings.push(names[i]+'池超额 '+overflow+'，借入 '+borrowed+'，仍有 '+dropped.length+' 条未进块'+(dropped.length?'（配额、总条数或字节/token预算）：'+dropped.map(d=>d.id).join('、'):''));
+        // Pinned overflow is a pool-level symptom: one target per pool, so the
+        // scheduler's 24h key debounce cannot be flooded by 40 pinned ids.
+        const poolKey = i===0 ? 'rule' : 'profile';
+        if (pinTotal > caps[0]+caps[1]) note('pinned_overflow', 'pinned', {pinned:pinTotal, cap:caps[0]+caps[1]});
+        if (overflow) note('pinned_overflow', poolKey, {pool:poolKey, pinned:pinTotal, overflow, cap:caps[i]});
+        for (const d of dropped) note('oversize', d.id, {pool:poolKey, cap:caps[i]});
+    }
+    const score = d => 0.62*(d.importance/10) + 0.23*d.confidence + 0.15*Math.pow(decayPerHour,Math.max(0,(now-(d.updated || d.created))/HOUR));
+    const ordinary = active.filter(d=>!d.pinned).sort((a,b)=>score(b)-score(a) || tie(a,b));
+    // Keep the existing ordinary seat mix, using importance/recency inside the rule queue.
+    const ordinaryRules=rankedRules.filter(d=>!d.pinned);
+    let rulePos=0;
+    for (const d of ordinary) {
+        if (count >= hotEntries) break;
+        if(poolOf(d)==='rule') add(0,ordinaryRules[rulePos++]); else add(2,d); // Skip oversized lines; a shorter, lower-ranked candidate may still fit.
+    }
+    for (const d of digests) {
+        const sources = d.sources, digestName = d.name ?? '(unnamed)';
+        if (!Array.isArray(sources) || !sources.length || sources.some(id => typeof id !== 'string' || !known.has(id) || sensitive.has(id))) {
+            privacyWarnings.add('digest_block: ' + digestName);
+            note('digest_block', digestName, {sources:Array.isArray(sources) ? sources.length : 0});
+            if (Array.isArray(sources)) for (const id of sources) if (sensitive.has(id)) blocked.add(id);
+            continue;
+        }
+        if (sources.some(id => !eligible.has(id))) {
+            privacyWarnings.add('digest_stale: ' + digestName);
+            note('digest_stale', digestName, {sources:sources.length});
+            continue;
+        }
+        addLine(2,'- '+d.title+': '+extractSnippet(d.body,160));
+    }
+    const blockedIds = [...blocked].sort();
+    for (const id of blockedIds) { privacyWarnings.add('sensitive_block: ' + id); note('sensitive', id); }
+    for (const doc of expiredDocs) note('validTo_expired', doc.id, {scope:doc.scope, validTo:doc.validTo});
+    for (const doc of missingSensitiveDocs) note('sensitive_missing', doc.id, {scope:doc.scope});
+    warnings.push(...[...privacyWarnings].sort());
+    const hasContent = lines.some(group=>group.length);
+    const out = hasContent ? sections() : [];
+    const resident = new Set(selected.flat());
+    const ruleCandidates = rankedRules.filter(d=>!resident.has(d.id) && d.triggers?.length)
+        .map(d=>({id:d.id,triggers:d.triggers,line:row(d)}));
+    const segmentById=Object.fromEntries(selected.flatMap((group,i)=>group.map(id=>[id,names[i]??'其余'])));
+    const tokensEstimate = hasContent ? estimateTokens(renderContextText(out,footer)) : 0;
+    // Budget overrun only: sitting at/near the cap is normal fill, never a symptom.
+    if (bytes > budgetCaps.byteBudget || tokens > budgetCaps.tokenBudget) note('hot_budget', 'hot', {bytes, byteBudget:budgetCaps.byteBudget, tokens, tokenBudget:budgetCaps.tokenBudget});
+    return {segmentById,ruleBytes:hasContent ? ruleBytes : 0, ruleCandidates, earliestValidTo, sections:out, ids:selected.flat(), warnings, blockedIds, hasContent, tokensEstimate,
+        issues, eligibleIds:[...eligible], budget:{tokenBudget:budgetCaps.tokenBudget, byteBudget:budgetCaps.byteBudget}};
+}
+/** Render the exact injected block around a hot-index layout. */
+export function renderContextText(sections, footer = CONTEXT_FOOTER) {
+    return `${CONTEXT_HEADER}\n\n${sections.join("\n")}\n\n${footer}`;
+}
+function parseAsOfSafe(value, fallback) {
+    if (typeof value === "number" && Number.isFinite(value))
+        return value;
+    if (typeof value === "string") {
+        const trimmed = value.trim();
+        if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+            const ts = Date.parse(`${trimmed}T23:59:59.999Z`);
+            if (Number.isFinite(ts))
+                return ts;
+        }
+        const ts = Date.parse(trimmed);
+        if (Number.isFinite(ts))
+            return ts;
+    }
+    return fallback;
+}
+function fakeRecord(doc) {
+    return {
+        schema: 1,
+        id: doc.id,
+        type: doc.type,
+        scope: doc.scope,
+        project: doc.project,
+        title: doc.title,
+        description: doc.description,
+        content: "",
+        tags: doc.tags,
+        entities: doc.entities,
+        importance: doc.importance,
+        confidence: doc.confidence,
+        pool: poolOf(doc),
+        pinned: doc.pinned,
+        status: doc.status,
+        created: doc.created,
+        updated: doc.updated,
+        lastUsed: doc.lastUsed || undefined,
+        usedCount: doc.usedCount,
+        validFrom: doc.validFrom,
+        validTo: doc.validTo,
+        observedAt: doc.created,
+        evidence: 1,
+        source: { harness: "unknown", ts: doc.created },
+        provenance: [],
+        links: doc.links,
+        supersedes: [],
+        supersededBy: null,
+    };
+}
+//# sourceMappingURL=retrieval.js.map

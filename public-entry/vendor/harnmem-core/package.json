@@ -1,0 +1,50 @@
+{
+  "name": "@harnmem/core",
+  "version": "0.4.55-r2r3.13",
+  "private": true,
+  "description": "Cross-harness agent memory engine: one shared store of plain, human-editable Markdown under ~/.harnmem — no server, no vector database, no embedding model, zero runtime dependencies. Memories written in one coding agent are available in every other.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "agent-memory",
+    "memory",
+    "llm",
+    "coding-agents",
+    "file-native",
+    "local-first",
+    "bm25",
+    "markdown",
+    "cross-harness"
+  ],
+  "engines": {
+    "node": ">=22.15"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist/*.js",
+    "dist/*.d.ts",
+    "cordis.patch.yml",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ys118/harnmem.git",
+    "directory": "packages/core"
+  },
+  "homepage": "https://github.com/ys118/harnmem/tree/master/packages/core#readme",
+  "bugs": {
+    "url": "https://github.com/ys118/harnmem/issues"
+  },
+  "author": "HarnMem contributors",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}

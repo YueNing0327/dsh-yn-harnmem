@@ -1,0 +1,59 @@
+// R3 maintenance coordinator. Callbacks are trusted host services, never tool parameters.
+// A domain must have its OWN store; a session submits data, not a path, identity, review or approval.
+import {createHash} from 'node:crypto';
+import {auditDraft} from './source-draft-audit.js';
+import {sourceSubject} from './source-dream-approval.js';
+import {serializeRecord,indexLine,parseFrontmatter} from './frontmatter.js';
+const deny=()=>{throw Error('draft_unavailable')};
+const label=s=>typeof s==='string'&&s.length>0&&s.length<=512;
+const okid=s=>typeof s==='string'&&/^[a-zA-Z0-9_:-]{1,120}$/.test(s);
+const hash=v=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
+const base=h=>JSON.stringify([h.gen,h.digest,h.revocationSeq]);
+const unique=arr=>[...new Set(arr)];
+const noteKey=id=>'note:'+id;
+function makeValue(p,n,old,ctx,grant,stamp,audit,snap){
+ if(!okid(p.noteId)||typeof p.body!=='string'||!Number.isSafeInteger(p.nextRevision)||p.nextRevision!==(old?.revision??0)+1)deny();
+ const refs=new Map(),addRef=r=>refs.set(JSON.stringify([r.session,r.seq]),{session:r.session,seq:r.seq});for(const claim of p.claims){const a=audit.manifest.claims.find(a=>a.noteId===p.noteId&&a.claimId===claim.claimId);if(!a||claim.support!=='supported'||!a.refs.length)deny();for(const r of a.refs){if(r.authorized!==true||r.state!=='located'||!r.fingerprint)deny();addRef(r);}}
+ const retained=[];for(const item of p.retained){const original=old?.oldClaims?.find(x=>x.id===item.oldClaimId);if(!original?.refs?.length||original.text!==item.text)deny();for(const r of original.refs){const allow=snap.authorize({...r,noteId:p.noteId,scope:n.claim.scope,domain:ctx.domain});if(allow!==true&&allow?.ok!==true)deny();const e=snap.sources.find(e=>e.session===r.session&&e.seq===r.seq);if(!e||e.deleted||typeof e.text!=='string'||!e.text||!Number.isSafeInteger(e.time)||e.time>stamp||createHash('sha256').update(e.text.normalize('NFKC')).digest('hex')!==r.fingerprint)deny();addRef(r);}retained.push(original);}
+ if(!refs.size||!Array.isArray(grant.subjects)||!grant.subjects.length||!grant.subjects.every(label)||grant.scope!==n.claim.scope||typeof grant.sensitive!=='boolean'||old&&(old.scope!==grant.scope||old.sensitive&&!grant.sensitive))deny();
+ // Only reviewed title/body may enter a model-visible field: a free description/alias is another claim.
+ const meta={title:p.title,description:p.body.slice(0,200),aliases:[],tags:[],entities:[],type:['user','project','reference','feedback'].includes(n.claim.type)?n.claim.type:'reference',category:'dream'};
+ const rec={...meta,id:p.noteId,revision:p.nextRevision,scope:grant.scope,status:'active',sensitive:grant.sensitive,content:p.body,evidenceRefs:[...refs.values()],created:old?.created??stamp,updated:stamp,updatedAt:stamp,project:grant.scope==='project'?ctx.domain:null,source:{harness:'unknown'},importance:5,confidence:1,pinned:false,usedCount:0,links:[],supersedes:[],supersededBy:null,oldClaimsSigned:true,oldClaimsRevision:p.nextRevision,oldClaims:p.claims.map((c,i)=>({id:c.claimId,text:c.text,refs:c.refs.map(r=>({session:r.session,seq:r.seq,fingerprint:r.fingerprint})),subject:n.claims.find(x=>x.id===c.claimId)?.subject,asOf:stamp})).concat(retained.filter(r=>!p.claims.some(c=>c.claimId===r.id&&c.text===r.text)))};
+ if(new Set(rec.oldClaims.map(x=>x.id)).size!==rec.oldClaims.length)deny();
+ const markdown=serializeRecord(rec),back=parseFrontmatter(markdown);if(back.errors.length||back.data.id!==rec.id||back.data.title!==rec.title||back.data.evidenceRefs?.length!==refs.size)deny();
+ return {version:1,domain:ctx.domain,record:rec,markdown,index:indexLine(rec),sidecar:{revision:rec.revision,claims:p.claims,retained:p.retained,supersede:p.supersede,approval:p.approval},parentRevision:old?.revision??null};
+}
+// Persist review decisions and opaque source identities only, never raw notes, excerpts, or reviewer names.
+// A trusted operator with the exact current projection can recompute these tags to locate the source.
+function reviewReceipt(row,c,snap,epoch,audit){const tag=(...v)=>hash([row.digest,...v]),ref=r=>({key:tag('source',r.session,r.seq),fp:r.fingerprint??null,state:r.state??null});return {version:1,draft:row.digest,base:row.base,subject:hash(c.subject),epoch:hash(epoch),evidence:hash(snap.revision),archive:hash(snap.generation),marks:hash([...snap.watermarks].sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0)),asOf:audit.asOf??null,ok:audit.ok,blocked:(audit.blocked??[]).map(b=>({at:tag(b.noteId,b.claimId),reason:b.code})),claims:(audit.manifest?.claims??[]).map(x=>({at:tag(x.noteId,x.claimId),textDigest:tag(x.text),refs:x.refs.map(ref),support:x.support,review:x.review?tag(x.review):null})),omissions:(audit.manifest?.omissions??[]).map(ref),buckets:Object.fromEntries(Object.entries(audit.manifest?.buckets??{}).map(([k,v])=>[k,v.map(x=>tag(x.noteId,x.revision,x.session,x.seq))])),conflicts:(audit.manifest?.conflicts??[]).map(x=>({at:tag(x.noteId,x.claimId,x.oldClaimId),kind:x.kind,why:x.why})),changes:(audit.plans??[]).map(p=>({op:p.op,at:tag(p.noteId),base:p.baseRevision,next:p.nextRevision,body:tag(p.body),supersede:p.supersede.map(x=>tag(x.oldClaimId))})),fixes:(audit.fixQueue??[]).map(x=>({at:tag(x.noteId,x.revision),ref:ref(x.ref),state:x.state,keep:true,candidates:x.candidates.map(ref)}))};}
+export function createDreamWorkflow({inbox,storeFor,context,canStage,maintainer,reviewSnapshot,evidenceRevision,authorityEpoch,writeGrant,approval,canPublish,clock=Date.now}){
+ if(!inbox||![storeFor,context,canStage,maintainer,reviewSnapshot,evidenceRevision,authorityEpoch,writeGrant,approval,clock].every(x=>typeof x==='function'))deny();
+ function who(exec){const c=context(exec);if(!c||!label(c.domain)||!label(c.subject))deny();return c;}
+ return {async stage(exec,delivery,draft){const c=who(exec);if(canStage(c)!==true)deny();const store=storeFor(c.domain),h=await store.head();if(canStage(who(exec))!==true||who(exec).domain!==c.domain||who(exec).subject!==c.subject)deny();const r=inbox.stage({domain:c.domain,owner:c.subject,delivery,base:base(h),payload:draft});return {status:'staged',draftId:r.id};},
+ // Host-only operator inspector; no tool is registered for this method.
+ async inspect(exec,draftId){try{const c=who(exec);if(maintainer(c)!==true)deny();const epoch=authorityEpoch(c),ev=evidenceRevision(c);if(!label(epoch)||!label(ev))deny();const h=await storeFor(c.domain).head(),live=who(exec);if(live.subject!==c.subject||live.domain!==c.domain||maintainer(live)!==true||authorityEpoch(live)!==epoch||evidenceRevision(live)!==ev)deny();return inbox.reviewRows(c.domain,draftId).filter(x=>x.subject===hash(c.subject)&&x.epoch===hash(epoch)&&x.evidence===hash(ev)&&JSON.parse(x.base)[2]===h.revocationSeq);}catch{return [];}},
+ async maintain(exec,args){try{
+  const c=who(exec),isCurrent=()=>{const x=who(exec);return x.domain===c.domain&&x.subject===c.subject&&maintainer(x)===true};
+  if(!isCurrent()||(args?.operation==='publish_draft'&&canPublish?.(c)!==true)||!['audit_draft','publish_draft'].includes(args?.operation)||Object.keys(args).some(k=>!['operation','draftId'].includes(k)))deny();
+  const row=inbox.load(c.domain,args.draftId);if(!row)deny();const store=storeFor(c.domain),h=await store.head();if(row.base!==base(h))return {status:'stale'};
+  const draft=row.payload;if(!Array.isArray(draft.notes)||!draft.notes.length||draft.notes.length>24||draft.notes.some(n=>!n||n.oldClaims||!['add','revise'].includes(n.op)||(n.op==='add'?n.noteId!=null:!okid(n.noteId))))deny();
+  const epoch=authorityEpoch(c);if(!label(epoch))deny();const view=await store.read();if(h.gen!==view.gen||h.digest!==view.digest||h.revocationSeq!==view.revocationSeq)deny();
+  const records=new Map(view.records.filter(r=>!r.revoked&&!r.deleted&&r.value?.domain===c.domain&&r.key===noteKey(r.value.record?.id)).map(r=>[r.value.record.id,r]));
+  const snap=await reviewSnapshot(c,draft);if(!snap||typeof snap.authorize!=='function'||!label(snap.revision))deny();
+  const now=clock();if(!Number.isSafeInteger(draft.asOf)||draft.asOf>now||!label(snap.generation)||snap.domain!==c.domain||!(snap.watermarks instanceof Map)||!Array.isArray(snap.sources)||snap.revision!==evidenceRevision(c))deny();
+  // Only immutable original events committed by asOf in the trusted domain may serve as evidence.
+  for(const e of snap.sources){const w=snap.watermarks.get(e?.session);if(e?.domain!==c.domain||!Number.isSafeInteger(e.seq)||!Number.isSafeInteger(e.time)||!Number.isSafeInteger(e.committedAt)||e.committedAt<e.time||e.committedAt>draft.asOf||!Number.isSafeInteger(w)||e.seq>w)deny();}
+  const src=new Map(snap.sources.map(e=>[JSON.stringify([e.session,e.seq]),e]));if(src.size!==snap.sources.length)deny();const omissions=[];for(const hint of (snap.omissions??[])){const e=src.get(JSON.stringify([hint?.session,hint?.seq]));if(!e||e.deleted||typeof e.text!=='string'||!e.text)continue;const allow=snap.authorize({session:e.session,seq:e.seq,domain:c.domain,purpose:'review_omission'});if(allow===true||allow?.ok===true)omissions.push({session:e.session,seq:e.seq,text:e.text});}
+   const audit=auditDraft({draft,now,omissions,neighbors:snap.neighbors,detail:'full',existing:[...records.values()].map(r=>r.value.record),sources:snap.sources,reviews:(snap.reviews??[]).filter(r=>label(r?.reviewer)&&r.reviewer!==row.owner&&Number.isSafeInteger(r.checkedAt)&&r.checkedAt<=now),authorize:snap.authorize});
+  if(!isCurrent()||epoch!==authorityEpoch(c)||snap.revision!==evidenceRevision(c))deny();
+   inbox.recordReview(c.domain,row.id,reviewReceipt(row,c,snap,epoch,audit));
+  if(!audit?.ok||audit.publishable?.length!==draft.notes.length||audit.blocked?.length||audit.manifest.conflicts?.some(c=>c.kind==='cross_note'))return {status:'needs_review',ready:false};
+  const ops=[],seen=new Set(),grantChecks=[];for(const [i,p] of audit.publishable.entries()){const n=draft.notes[i],old=records.get(p.noteId);if(seen.has(p.noteId)||p.op!==n.op||(p.op==='revise'&&(!old||p.noteId!==n.noteId||old.value.record.revision!==n.baseRevision))||(p.op==='add'&&old))deny();seen.add(p.noteId);
+   const grant=writeGrant(c,n,p);if(!grant||grant.allowed!==true||!['user','shared','project'].includes(grant.scope)||!Array.isArray(grant.subjects))deny();if(old?.subjects?.some(s=>s!==noteKey(p.noteId)&&!s.startsWith('source:')&&!grant.subjects.includes(s)))deny();const signedGrant=hash([grant.scope,grant.sensitive,unique(grant.subjects).sort()]);grantChecks.push(()=>{const g=writeGrant(c,n,p);return g?.allowed===true&&Array.isArray(g.subjects)&&hash([g.scope,g.sensitive,unique(g.subjects).sort()])===signedGrant});const value=makeValue(p,n,old?.value.record,c,grant,draft.asOf,audit,snap);ops.push({key:noteKey(p.noteId),value,subjects:unique([...grant.subjects,...(old?.subjects??[]),...value.record.evidenceRefs.map(r=>sourceSubject(r.session,r.seq)),noteKey(p.noteId)]).sort(),ifRevision:old?.rev??null});}
+  const descriptor={v:1,domain:c.domain,draftId:row.id,payload:row.digest,base:row.base,epoch,evidence:snap.revision,archive:snap.generation,watermarks:hash([...snap.watermarks].sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0)),operations:hash(ops)}, seal=hash(descriptor);
+  if(args.operation==='audit_draft')return {status:'audited',ready:true,seal};
+  const guard=()=>{if(canPublish?.(who(exec))!==true||!isCurrent()||epoch!==authorityEpoch(c)||snap.revision!==evidenceRevision(c)||!grantChecks.every(check=>check()))deny();const a=approval(c,seal,descriptor);if(a?.approved!==true||!label(a.by)||a.by===row.owner||a.seal!==seal)deny();};guard();
+  const commit=await store.commit({expected:h,expectedRevocationSeq:h.revocationSeq,assertNotRevoked:unique(ops.flatMap(o=>o.subjects)),writer:'dream',watermark:{seal,evidence:hash(snap.revision)},ops,guard,finalGuard:guard});
+  return {status:commit.committed?'published':'unchanged',generation:commit.gen};
+ }catch{return {status:'unavailable'}}}};
+}
