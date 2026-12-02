@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -12,10 +13,21 @@ os.environ.pop("HMEM_PYTHON_FALLBACK", None)
 from harnmem_ornn22 import HarnMemCore
 
 
+def node_available():
+    """True only when the vendored core worker's interpreter can actually be started."""
+    try:
+        subprocess.run([os.environ.get("HMEM_NODE", "node"), "--version"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def turn(number, user, assistant, time="2030-01-01"):
     return {"turn": number, "time": time, "user": user, "assistant": assistant}
 
 
+@unittest.skipUnless(node_available(), "the vendored core worker tests need Node.js >=22.15")
 class AdapterTests(unittest.TestCase):
     def setUp(self):
         self.system = HarnMemCore()
@@ -49,6 +61,8 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.system.ingest(turn(2, "skip", "turn"))
 
+
+class FallbackTests(unittest.TestCase):
     def test_notes_online_runs_without_node(self):
         import harnmem_notes_online
         saved = os.environ.get("HMEM_NODE")
