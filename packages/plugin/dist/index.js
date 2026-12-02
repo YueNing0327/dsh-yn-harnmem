@@ -63,7 +63,7 @@ export async function apply(ctx, config) {
     if (config?.sourceBridge === true) {
         const loadedCore=await import('@harnmem/core');
         if(typeof loadedCore.assertSourceAdapterVersion!=='function')throw Error('incompatible source core');
-        await loadedCore.assertSourceAdapterVersion('0.4.55-r2r3.13');
+        await loadedCore.assertSourceAdapterVersion("0.4.55-r2r3.15");
         const { registerSourceTools } = await import('./source-tools.js');
         const host = ctx.get?.('harnmemSourceHost');
         const opts=resolveSettings(config);
@@ -99,7 +99,7 @@ export async function apply(ctx, config) {
         level: settings.log === "on" ? "debug" : "error",
     }, ctx.logger);
     const sessions = new SessionManager(ctx, settings, log);
-    mountRawLayer(ctx, sessions, log);
+    const rawLayer = mountRawLayer(ctx, sessions, log);
     // Independent, pure hook: flushes the digest bound counters to audit. It
     // registers no engine/scheduler state and touches no injected text, so a
     // failure here can never affect injection or extraction.
@@ -241,7 +241,7 @@ export async function apply(ctx, config) {
     });
     // --- tools (08 §5): failure degrades to injection-only --------------------
     try {
-        await registerTools({ ctx, sessions, log, evidencePolicy: settings, toolPrefix: settings.toolPrefix, searchContentBudget: settings.searchContentBudget, searchFirstContentLimit: settings.searchFirstContentLimit, searchFold: settings.searchFold });
+        await registerTools({ ctx, sessions, log, rawLayer, evidencePolicy: settings, toolPrefix: settings.toolPrefix, searchContentBudget: settings.searchContentBudget, searchFirstContentLimit: settings.searchFirstContentLimit, searchFold: settings.searchFold, mainAbstain: settings.mainAbstain });
     }
     catch (err) {
         log.warn("tools.setupFailed", { error: errorMessage(err) });

@@ -28,6 +28,47 @@ function labelOf(value) {
     }
     return "?";
 }
+// Reasoning ladder negotiation (r2r3.15). Keyed by the provider/model label and
+// kept in module scope, which is process scope: the host rebuilds the bridge on
+// reload but the lessons learned from a provider stay valid. Nothing here widens
+// the ladder — a tier is only ever removed after the provider itself rejected it.
+const EFFORTS = ["none", "minimal", "low", undefined];
+const effortKey = (effort) => effort ?? "default";
+const reasoningLadders = new Map();
+function reasoningLadder(label) {
+    let state = reasoningLadders.get(label);
+    if (!state)
+        reasoningLadders.set(label, (state = { worked: null, rejected: new Set() }));
+    return state;
+}
+/** The original ladder minus rejected tiers, with the working tier first. */
+function ladderOrder(state) {
+    // Every tier was rejected last time: nothing cached is usable, so forget the
+    // route's rejections and walk the original ladder again, as r2r3.14 does.
+    if (EFFORTS.every((effort) => state.rejected.has(effortKey(effort))))
+        state.rejected = new Set();
+    const open = EFFORTS.filter((effort) => !state.rejected.has(effortKey(effort)));
+    if (state.worked === null)
+        return open;
+    const first = open.findIndex((effort) => effortKey(effort) === state.worked);
+    if (first <= 0)
+        return open;
+    return [open[first], ...open.slice(0, first), ...open.slice(first + 1)];
+}
+function acceptEffort(state, effort) {
+    state.worked = effortKey(effort);
+}
+/** Returns true when the rejected tier was the one known to work. */
+function rejectEffort(state, effort) {
+    const key = effortKey(effort);
+    state.rejected.add(key);
+    // A tier that worked once and is rejected later is a provider change, not a
+    // reason to keep preferring it.
+    if (state.worked !== key)
+        return false;
+    state.worked = null;
+    return true;
+}
 /** Structural user message accepted by the host's `llm` service. */
 function userMessage(text) {
     return {
@@ -199,6 +240,11 @@ export function createLlm(ctx, agent, log, extractLlm) {
         const startedAt = Date.now();
         const extract = req.purpose === 'extraction';
         const route = routeFor(req);
+        // One reasoning negotiation per provider/model, remembered for the life of
+        // the process (r2r3.15): a tier that answered UNSUPPORTED_REASONING_EFFORT
+        // is not asked again, and the tier that worked is tried first. For a route
+        // seen for the first time the order is the untouched original ladder.
+        const ladder = reasoningLadder(route.label);
         // Core sizes the extraction request from the digest (extract.js
         // extractMaxTokens, 4096..16384) and sends that number as maxTokens, so
         // it is the authoritative ask: raising it here would desync core's
@@ -233,12 +279,27 @@ export function createLlm(ctx, agent, log, extractLlm) {
         // signal unsupported efforts with finish kind "error" + UNSUPPORTED_REASONING_EFFORT.
         let result;
         try {
-            for (const effort of ["none", "minimal", "low", undefined]) {
+            const order = ladderOrder(ladder), tried = new Set();
+            let changed = false;
+            for (let i = 0; i < order.length; i++) {
+                const effort = order[i];
+                tried.add(effortKey(effort));
                 result = await attempt(effort, req, maxTokens, route);
                 if (result.finishKind === "error" && failureCode(result.failure) === "UNSUPPORTED_REASONING_EFFORT") {
                     log.debug("llm.reasoningUnsupported", { label: route.label, effort: effort ?? "default" });
+                    if (rejectEffort(ladder, effort))
+                        changed = true;
+                    // The known-working tier stopped working and the cached
+                    // candidates ran out: the route changed, so forget the older
+                    // rejections and walk the rest of the original ladder once.
+                    if (changed && i === order.length - 1) {
+                        changed = false;
+                        ladder.rejected = new Set(tried);
+                        order.push(...EFFORTS.filter((e) => !tried.has(effortKey(e))));
+                    }
                     continue;
                 }
+                acceptEffort(ladder, effort);
                 break;
             }
             if (!result)

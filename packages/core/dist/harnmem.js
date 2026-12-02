@@ -987,6 +987,13 @@ export class HarnMem {
         writable(this.config);
         try {
             const messages = (input.messages ?? []).filter((message) => message.text && message.text.trim());
+            // r2r3.15: a caller that can rebuild this window from its own durable
+            // source (DSH: authorized raw transcript) opts in with sourceRebuildable,
+            // and a window too short to extract then skips the journal rewrite and
+            // usage flush. Without the flag the journal is appended exactly as before.
+            if (input.sourceRebuildable && this.config.llm && !this.config.readOnly && this.config.write?.autoExtract && !input.skipExtract
+                && messages.filter((message) => message.role === "user" && message.text.trim().length > 0).length < (this.config.write.minUserMessages ?? 3))
+                return skip("too_few_messages");
             if (messages.length > 0) {
                 await this.store.appendSession({
                     harness: this.config.harness,

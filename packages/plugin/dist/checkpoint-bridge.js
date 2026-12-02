@@ -104,7 +104,9 @@ export async function checkpointEnd(state,input){
     };
     const messages=through===tip?input.messages:windowAt(all,through);
     await frame.check();
-    return run.sessionEnd({...input,messages,prepareExtraction:async mm=>{
+    // The authorized frame (raw/ownEvents) rebuilds this window on the next
+    // checkpoint, so a too-short window need not be journaled (r2r3.15).
+    return run.sessionEnd({...input,messages,sourceRebuildable:true,prepareExtraction:async mm=>{
         await frame.check();if(!prepared)return mm;
         // The REAL user and digest gates already passed on the source window.
         // The second floor in runExtractionAttempt must not discard short deltas.

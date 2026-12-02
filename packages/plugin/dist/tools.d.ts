@@ -16,6 +16,8 @@ import { Logger } from "./log.js";
 export declare function renderSearch(result: SearchResult, readTool?: string, searchContentBudget?: number, searchFirstContentLimit?: number, searchFold?: boolean): string;
 export interface ToolDeps {
     evidencePolicy?: Pick<import('./config.js').EffectiveSettings, 'allowExternalEvidence' | 'maxExternalRefs'>;
+    mainAbstain?: boolean;
+    rawLayer?: { blocked: (session: string) => boolean; health: () => object };
     ctx: HostContext;
     sessions: SessionManager;
     log: Logger;

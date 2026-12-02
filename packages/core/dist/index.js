@@ -1,10 +1,11 @@
 /** Public surface of @harnmem/core. Harness adapters should import from here only. */
 // Deliberately lazy: the legacy path never reads a new manifest or opens the anchored store.
-export async function assertSourceAdapterVersion(expected){const {default:pkg}=await import('../package.json',{with:{type:'json'}});if(expected!=='0.4.55-r2r3.13'||pkg.name!=='@harnmem/core'||pkg.version!==expected)throw Error('incompatible source core');}
+export async function assertSourceAdapterVersion(expected){const {default:pkg}=await import('../package.json',{with:{type:'json'}});if(expected!=='0.4.55-r2r3.15'||pkg.name!=='@harnmem/core'||pkg.version!==expected)throw Error('incompatible source core');}
 export { exclusive as lockHome } from './home-lock.js';
 export {redactText,redactFields,sensitiveText} from './record-policy.js';
 export { lexicalProfile, sourceTermBag, bm25TermScore, lexicalEvidence, compareLexical, createLexicalCollection } from './lexical-source.js';
 export { HarnMem } from "./harnmem.js";
+export { sharedRecords } from './shared-layer.js';
 export { HARNMEM_API_VERSION } from "./types.js";
 export { resolveHome } from "./home-layout.js";
 export { estimateTokens, newMemoryId } from "./util.js";
@@ -15,6 +16,7 @@ export { pendingSuggestions, resolveSuggestion } from './pending-suggestions.js'
 export { MemoryInspector, openInspector } from "./inspect.js";
 export { DEFAULT_SUGGEST_PROMPT, buildSuggestCorpus, buildSuggestPrompt, cleanTerm, harvestTerms, parseSuggestionGroups, suggestFromResponse, suggestSynonyms, validateSuggestions, } from "./suggest.js";
 export {FIXED_CONTRACT, ANSWER_CONTRACT_CODE, UNVERIFIED_TEXT} from './source-v3-answer.js';
+export { classifyV3, adjudicationForBridge, queryAnchors } from './source-abstain-v3.js';
 export {createOfflineSourceHost} from './source-host.js';
 export {renderSourceHot} from './source-hot.js';
 export {buildSourceSidecar,openSourceSidecar} from './source-sidecar.js';

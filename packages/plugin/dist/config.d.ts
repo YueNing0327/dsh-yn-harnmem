@@ -43,6 +43,7 @@ export interface DshHarnMemConfig {
     searchFirstContentLimit?: number;
     /** Apply frozen M conversation-turn folding to explicit search rendering. */
     searchFold?: boolean;
+    mainAbstain?: boolean;
     maxPinnedRule?: number;
     maxPinnedProfile?: number;
     maxPinned?: number;
@@ -84,6 +85,7 @@ export interface EffectiveSettings {
     searchContentBudget: number;
     searchFirstContentLimit: number;
     searchFold: boolean;
+    mainAbstain: boolean;
     maxPinnedRule: number;
     maxPinnedProfile: number;
     quotas: Pick<DshHarnMemConfig, "maxPinned" | "maxPinnedRule" | "maxPinnedProfile">;

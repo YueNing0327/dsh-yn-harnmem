@@ -344,6 +344,8 @@ export interface SessionEndInput {
     prepareExtraction?: (messages: TranscriptMessage[]) => Promise<TranscriptMessage[]>;
     /** Free-form reason ("quit" | "session_end" | ...). */
     reason?: string;
+    /** The caller can rebuild this window from its own durable source; a window below minUserMessages then skips the session journal (r2r3.15). */
+    sourceRebuildable?: boolean;
     /** Skip extraction even if autoExtract is on. */
     skipExtract?: boolean;
 }

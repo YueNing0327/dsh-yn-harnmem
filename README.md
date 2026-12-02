@@ -4,15 +4,15 @@
 
 ## 安装
 
-本文按已装好 **plugin `0.4.55-r2r3.13b` + core `0.4.55-r2r3.13`** 的配置说明，`sourceBridge` 保持关闭，使用常规记忆工具。
+本文按已装好 **plugin `0.4.55-r2r3.15` + core `0.4.55-r2r3.15`** 的配置说明，`sourceBridge` 保持关闭，使用常规记忆工具。
 
 只在符合以下依赖范围的 Windows 桌面版 DSH 上实测过：插件列出的 `@deepseek-ai/dsh-*` 宿主包要求 `>=0.1.5-rc.2 <0.3.0`，`@deepseek-ai/cordis` 要求 `>=4.0.2 <5.0.0`。Linux 和 macOS 有非 Windows 代码分支，但没有实测。
 
 **用本地 tgz 安装。** 先取得本节指定版本的两个发布 tgz，不能用仓库源码压缩包代替。以下适用于由 pnpm 管理、采用 `nodeLinker: hoisted` 的已有桌面 profile（如 `~/.dsh/profiles/<名字>`），不用 npm。实测的是隔离副本上的脚本安装和回退；下面的手工步骤按相同的依赖关系整理，未逐条实机验证。
 
 1. **停机、备份。** 完全退出 DSH，等正在操作该 profile 的 pnpm 进程结束。把整个 `<profile>`（含隐藏文件与 `node_modules`）和 `~/.harnmem` 备份到别处；改过目录的，备份实际记忆库和原文区。下面都在目标 `<profile>` 中操作，使用该 profile 原有版本的 pnpm。
-2. **先装 core。** 在 profile 下建 `harnmem-pkgs/`，放入配套的两个 tgz，并保留它们。在 `pnpm-workspace.yaml` 的现有 `overrides` 下设置 `'@harnmem/core': 'file:./harnmem-pkgs/harnmem-core-0.4.55-r2r3.13.tgz'`（没有该段就添加，其他项保留）。运行 `pnpm add -w --offline --ignore-scripts ./harnmem-pkgs/harnmem-core-0.4.55-r2r3.13.tgz`。离线安装要求其他依赖已在 pnpm 缓存里；报缺包就先停下，不要重启半装好的 profile。
-3. **再装 plugin。** 在 `<profile>/package.json` 的 `dependencies` 中把 `dsh-harnmem` 设为 `file:./harnmem-pkgs/dsh-harnmem-0.4.55-r2r3.13b.tgz`。若上一步是首次把 core 加为直接依赖，现在只删这条临时记录，保留 workspace 的 core 覆盖项；插件会依赖它。在同一文件的 `dsh.profile.bundles` 数组中加入 `"dsh-harnmem"`，已有则不重复。运行 `pnpm install --offline --ignore-scripts --no-frozen-lockfile`。让 pnpm 更新 `pnpm-lock.yaml` 和安装目录中的锁，不手改；核对锁中 plugin 的依赖指向上述 core tgz。插件自带的 `dsh.bundle.patch` 会让宿主加载包内的 `cordis.patch.yml`，不要覆盖 profile 自己的同名文件。
+2. **先装 core。** 在 profile 下建 `harnmem-pkgs/`，放入配套的两个 tgz，并保留它们。在 `pnpm-workspace.yaml` 的现有 `overrides` 下设置 `'@harnmem/core': 'file:./harnmem-pkgs/harnmem-core-0.4.55-r2r3.15.tgz'`（没有该段就添加，其他项保留）。运行 `pnpm add -w --offline --ignore-scripts ./harnmem-pkgs/harnmem-core-0.4.55-r2r3.15.tgz`。离线安装要求其他依赖已在 pnpm 缓存里；报缺包就先停下，不要重启半装好的 profile。
+3. **再装 plugin。** 在 `<profile>/package.json` 的 `dependencies` 中把 `dsh-harnmem` 设为 `file:./harnmem-pkgs/dsh-harnmem-0.4.55-r2r3.15.tgz`。若上一步是首次把 core 加为直接依赖，现在只删这条临时记录，保留 workspace 的 core 覆盖项；插件会依赖它。在同一文件的 `dsh.profile.bundles` 数组中加入 `"dsh-harnmem"`，已有则不重复。运行 `pnpm install --offline --ignore-scripts --no-frozen-lockfile`。让 pnpm 更新 `pnpm-lock.yaml` 和安装目录中的锁，不手改；核对锁中 plugin 的依赖指向上述 core tgz。插件自带的 `dsh.bundle.patch` 会让宿主加载包内的 `cordis.patch.yml`，不要覆盖 profile 自己的同名文件。
 4. **重启、验收。** 先核对 `<profile>/node_modules/@harnmem/core/package.json` 和 `<profile>/node_modules/dsh-harnmem/package.json` 的 `version` 与本节开头一致；再重启 DSH，在调试日志中确认 `plugin.ready`，并查看 `harnmem_search` 是否可用。就绪日志本身不含版本号。
 5. **回退。** 完全退出 DSH，把当前 profile 移到一旁，恢复升级前的整个 profile，再重启核对旧版本。只回退插件不必覆盖记忆库；若还要撤销数据变更，先另存升级后新增的数据，再恢复相应的记忆库或原文区备份。
 
@@ -42,18 +42,19 @@
 
 ## 已知局限与下一步
 
-- **当前装机版。** 显式启用 `sourceBridge` 的路径可以按严格策略拒答。本文装机配置关闭了这个开关，主路径没有拒答能力，空结果只能读作“这次没找到”。
+- **主路径拒答。** `mainAbstain` 默认开启，主路径遇到可能缺证的查询会先核实原文范围；证据不足时在结果上标「低置信」并照常给出候选，不是空结果。这个标记只说明这次检索的支撑不足，不代表笔记里没有相关内容。`sourceBridge` 仍保持关闭。
+- **`r2r3.15` 相对 `r2r3.14` 的变化。** 检索路径逐字节相同，检索耗时没有改善；收益在别处——短窗会话结束跳过 journal 读写（p50 `4.07/3.07/3.88ms → 2.01/2.06/1.99ms`），不支持所选档位的思考请求失败数从 `141` 降到 `3`。
 
-### 隔离验证通过，待装机
+### 已装机（`r2r3.14` 隔离验证，随 `r2r3.15` 发布）
 
 - **笔记缺证据时查原文。** `r2r3.14` 的原文切块在 LME-S 上取得 raw R@5 **398/500**，对照中 **60/60** 保持不变。命中只说明证据进了前五块，回答是否正确要另测。模型重排和向量检索都要等真实库评估后再决定是否采用。
 - **端到端回答。** 原文切块的隔离验证中，英文为 **77.6%（+9.0）**，中文为 **82.2%（+4.0）**。收益只在本次对照中成立，实测代价是 p95 延迟 **+36.7ms**。
 - **两步拒答。** 先看已有证据，不足时再扩大读取范围。隔离验证中，LME typeI 拒答 **13/42**，Ornn 拒答 **8/12**，误拒 **0/82**。覆盖范围仍有限，typeII 拒答为 **0/72**。
-- **真实库拒答。** 隔离配置中 `mainAbstain` 默认为 `true`，真实库严格拒答 **2/60**（RQ-012、RQ-014），平均 **7184B/题**。这个默认值只属于待装机配置，桌面主路径仍按上节所述运行。
+- **真实库拒答。** 装机配置中 `mainAbstain` 默认为 `true`，真实库严格拒答 **2/60**（RQ-012、RQ-014），平均 **7184B/题**。这组数字只覆盖那 60 个查询。
 
 ## Ornn8 记忆榜提交包
 
-- **冻结配置可查。** [提交包](./public-entry/ENTRY.md)记录了 [Ornn8 Chat Memory Benchmark 2.2](https://github.com/Ornn8/chat-memory-benchmark) 的配置和冻结时点，[适配器](./public-entry/adapter/harnmem_notes_online.py)与桌面插件共用 `vendor/harnmem-core` 的笔记抽取和检索代码。共用范围限于这套核心，复现榜单仍要用提交包的配置。
+- **冻结配置可查。** [提交包](./public-entry/ENTRY.md)记录了 [Ornn8 Chat Memory Benchmark 2.2](https://github.com/Ornn8/chat-memory-benchmark) 的配置和冻结时点，[适配器](./public-entry/adapter/harnmem_notes_online.py)与桌面插件共用同一套笔记抽取和检索实现。提交包内切成 `vendor/harnmem-core`（core `0.4.55-r2r3.13`），冻结后不随仓库 `packages/` 的更新跟进；共用范围限于这套核心，复现榜单仍要用提交包的配置。
 - **按问题分配提示词。** 问题含时间表达时才附事件日期，自然对话榜只在词法得分和标题命中词数都达到门槛时增加预算。调整只依据问题措辞，日期或预算本身都不能补上笔记里缺的事实。
 - **开发集综合分。** 按 Ornn 2.2 官方 `C_ref` 口径两轮重测，加权综合 S 从基线 **38.79** 到只开日期标注的 **40.47**，两项都开为 **41.91**。分数只属于开发集，封存题面另计。
 - **开发集自然榜。** 想起率从 **25.93%** 升至 **29.63%**，克制率 **88.24%**，记忆泄漏与尾轮污染均为 **0**。零值只对应后两项，编造仍有 **1/79**。

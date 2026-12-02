@@ -447,15 +447,48 @@ async function readLegacy(dir, manifest, read = readFile) {
   };
 }
 
-export async function readSession({ root, project, sessionId, read = readFile }) {
-  await ensureRawReady(root);
+// Search projects two event types. Inline v3 messages are already plain JSON. Only
+// storage markers (or Unicode escapes which can spell a marker) need restoration.
+// Resolve referenced message payloads with the same integrity checks as full reads.
+async function readMessages(root, project, dir, buffer, read) {
+  const events = [], encoded = [], positions = [];
+  for (const frame of decodeFrames(buffer)) {
+    for (const line of frame.toString('utf8').split('\n')) {
+      if (!line) continue;
+      const row = JSON.parse(line);
+      if (row.type !== 'user/message' && row.type !== 'assistant/message') continue;
+      if (line.includes('$raw') || line.includes('\\u')) {
+        encoded.push(row);
+        positions.push(events.length);
+      }
+      events.push(row);
+    }
+  }
+  if (encoded.length) {
+    const store = await loadStore(root, project, dir, encoded, read);
+    for (let i = 0; i < encoded.length; ++i) events[positions[i]] = expandEvent(encoded[i], store);
+  }
+  return events;
+}
+
+export async function readSession({ root, project, sessionId, read = readFile, messagesOnly = false, readOnly = false }) {
+  if (!readOnly) await ensureRawReady(root);
   const dir = sessionDir(root, project, sessionId);
   const manifest = JSON.parse(await read(join(dir, 'manifest.json'), 'utf8'));
   if (manifest.schema === LEGACY_SCHEMA) return readLegacy(dir, manifest, read);
   if (manifest.schema !== SCHEMA) {
     throw incompatible(manifest.schema);
   }
-  const rows = parseRecords(await read(join(dir, 'events.jsonl.zst')));
+  let buffer = await read(join(dir, 'events.jsonl.zst'));
+  if (messagesOnly) {
+    const committedBytes = manifest.eventBytes;
+    if (!Number.isSafeInteger(committedBytes) || committedBytes < 0 || committedBytes > buffer.length) throw fail('RAW_MANIFEST_WATERMARK', 'invalid eventBytes watermark');
+    buffer = buffer.subarray(0, committedBytes);
+    const events = (await readMessages(root, project, dir, buffer, read))
+      .filter(event => Number.isSafeInteger(event.seq) && event.seq <= manifest.lastSeq);
+    return { manifest, header: manifest.header, events, schema: manifest.schema, legacy: false };
+  }
+  const rows = parseRecords(buffer);
   const store = await loadStore(root, project, dir, rows, read);
   const events = rows.map(row => expandEvent(row, store));
   return { manifest, header: manifest.header, events, schema: manifest.schema, legacy: false };

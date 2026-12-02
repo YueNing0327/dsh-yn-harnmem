@@ -9,6 +9,9 @@
  * (docs/research/dsh-write-silence-2026-10-23.md §2.1).
  */
 import { searchObservation, observeRead, observeWrite } from './shadow-session.js';
+import {prepareRawIndex,searchRaw,joinRaw,readRawPage,rawSearchHealth} from './raw-channel.js';
+import { fixedSearchWire } from './main-search-wire.js';
+import {renderRawStatus} from './raw-status.js';
 import { validateRefs, auditMemory, evidenceReport } from "./archive.js";
 import { dream } from "./dream.js";
 import { errorMessage } from "./snapshot.js";
@@ -483,7 +486,7 @@ export async function registerTools(deps) {
         define({
             name: t("search"),
             output: stringOutput,
-            description: "Search persistent HarnMem memory (user + current project). Sensitive hits hide description and body by default; set includeSensitive:true to return their excerpts.",
+            description: "Search persistent HarnMem memory (user + current project). Sensitive note hits hide descriptions and bodies by default. Also returns a separately budgeted rawEvidence field of non-sensitive project utterances; raw_page reads longer ranges.",
             parameters: {
                 query: { type: "string", required: true, description: "natural-language query; Chinese is matched by bigram" },
                 limit: { type: "number" },
@@ -515,8 +518,35 @@ export async function registerTools(deps) {
                 };
                 try {
                     const budget = deps.searchContentBudget ?? 3000;
-                    const result = await engine.search({...options,...searchObservation(state), ...(budget > 0 ? {includeContent: true} : {})});
-                    return renderSearch({...result, requestedLimit}, t("read"), budget, deps.searchFirstContentLimit, deps.searchFold ?? true);
+                    const project = engine.project?.id;
+                    const rawOptions = {project, query, blocked: deps.rawLayer?.blocked, readTool: t('read')};
+                    const eligible = project && options.scope !== 'user' && !options.asOf && !options.entity && !state?.sensitive;
+                    // Overlap archive preparation and note retrieval. Authorize hits only after notes are ready.
+                    const prepared = eligible ? prepareRawIndex(rawOptions).catch(() => {
+                        deps.log.warn('raw.searchUnavailable', {});
+                        return null;
+                    }) : null;
+                    const request = {...options, ...searchObservation(state), ...(budget > 0 ? {includeContent: true} : {})};
+                    let proof = null;
+                    if (deps.mainAbstain !== false) {
+                        try {
+                            proof = await import('./main-abstain.js');
+                            proof.beginMainAbstain(engine, request);
+                        } catch { proof = null; }
+                    }
+                    const result = await engine.search(request);
+                    const notes = renderSearch({...result, requestedLimit}, t("read"), budget, deps.searchFirstContentLimit, deps.searchFold ?? true);
+                    const wire = deps.mainAbstain === false ? notes : fixedSearchWire(notes);
+                    if (prepared && !state?.sensitive && project === engine.project?.id) {
+                        try {
+                            const raw = await searchRaw(rawOptions, prepared);
+                            // A note-only proof cannot establish absence when the raw channel has evidence.
+                            if (raw?.text && !state?.sensitive && project === engine.project?.id) return joinRaw(wire, raw);
+                        } catch { deps.log.warn('raw.searchUnavailable', {}); }
+                    }
+                    try {
+                        return proof ? await proof.mainAbstain({engine, state, options: request, result, wire}) : wire;
+                    } catch { return wire; }
                 }
                 catch (err) {
                     return `${t("search")} failed: ${errorMessage(err)}`;
@@ -531,6 +561,7 @@ export async function registerTools(deps) {
                 id: { type: "string" },
                 as_of: { type: "string" },
                 include_history: { type: "boolean" },
+                raw_page: {type:'object', additionalProperties:false, description:'Page through a rawEvidence range in this project. Copy the cursor from search or next.', properties:{session:{type:'string',required:true},from:{type:'integer',required:true},to:{type:'integer',required:true},seq:{type:'integer'},offset:{type:'integer'}}},
                 evidence_refs: {
                     type: "array",
                     items: {
@@ -546,6 +577,11 @@ export async function registerTools(deps) {
                 if (!engine)
                     return unavailable(t("read"));
                 const id = asString(args["id"]);
+                if (args.raw_page !== undefined) {
+                    if (id || args.evidence_refs || args.as_of || args.include_history || state?.sensitive || !engine.project?.id) return 'raw_page: unavailable';
+                    try { return await readRawPage({project:engine.project.id, page:args.raw_page, blocked:deps.rawLayer?.blocked, readTool:t('read')}); }
+                    catch { return 'raw_page: unavailable'; }
+                }
                 const requestedRefs = Array.isArray(args["evidence_refs"]) ? args["evidence_refs"] : [];
                 // The caller's authority travels with the call: session first, project second.
                 const scope = { sessionId: state?.sessionId ?? null, projectId: state?.projectId ?? null, sensitive: state?.sensitive === true };
@@ -629,7 +665,8 @@ export async function registerTools(deps) {
                 if (!engine)
                     return unavailable(t("status"));
                 try {
-                    return renderStatus(await engine.stats());
+                    const text = renderStatus(await engine.stats());
+                    return renderRawStatus(text,deps.rawLayer?.health(),rawSearchHealth());
                 }
                 catch (err) {
                     return `${t("status")} failed: ${errorMessage(err)}`;
