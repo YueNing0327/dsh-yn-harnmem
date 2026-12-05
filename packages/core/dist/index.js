@@ -1,8 +1,12 @@
 /** Public surface of @harnmem/core. Harness adapters should import from here only. */
 // Deliberately lazy: the legacy path never reads a new manifest or opens the anchored store.
-export async function assertSourceAdapterVersion(expected){const {default:pkg}=await import('../package.json',{with:{type:'json'}});if(expected!=='0.4.55-r2r3.15'||pkg.name!=='@harnmem/core'||pkg.version!==expected)throw Error('incompatible source core');}
+export async function assertSourceAdapterVersion(expected) {
+    const {default: pkg} = await import('../package.json', {with:{type:'json'}});
+    if (pkg.name !== '@harnmem/core' || pkg.version !== expected) throw Error('incompatible source core');
+}
 export { exclusive as lockHome } from './home-lock.js';
-export {redactText,redactFields,sensitiveText} from './record-policy.js';
+export {redactText,redactTextV1,redactFields,sensitiveText,credentialField,redactedEntries} from './record-policy.js';
+export { EXTRACT_WINDOW, LEGACY_EXTRACT_WINDOW, extractionDigestPrefix, buildDigest } from "./extract.js";
 export { lexicalProfile, sourceTermBag, bm25TermScore, lexicalEvidence, compareLexical, createLexicalCollection } from './lexical-source.js';
 export { HarnMem } from "./harnmem.js";
 export { sharedRecords } from './shared-layer.js';
@@ -11,7 +15,7 @@ export { resolveHome } from "./home-layout.js";
 export { estimateTokens, newMemoryId } from "./util.js";
 export { deployDefaultAssets, findAssetRoot, listSynonymFiles, loadPromptAsset, loadSynonymGroups, parsePromptAsset, parseSynonymTable, readAssetRaw, } from "./assets.js";
 export { renderHotContextSync, } from "./hot-context.js";
-export { layoutHotContext, renderContextText, contextFooter, CONTEXT_HEADER, CONTEXT_FOOTER } from "./retrieval.js";
+export { isCurrentlyValid, layoutHotContext, renderContextText, contextFooter, CONTEXT_HEADER, CONTEXT_FOOTER } from "./retrieval.js";
 export { pendingSuggestions, resolveSuggestion } from './pending-suggestions.js';
 export { MemoryInspector, openInspector } from "./inspect.js";
 export { DEFAULT_SUGGEST_PROMPT, buildSuggestCorpus, buildSuggestPrompt, cleanTerm, harvestTerms, parseSuggestionGroups, suggestFromResponse, suggestSynonyms, validateSuggestions, } from "./suggest.js";

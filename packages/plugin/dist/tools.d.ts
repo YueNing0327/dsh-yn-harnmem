@@ -24,6 +24,9 @@ export interface ToolDeps {
     /** Prefix for the five tool names (default `harnmem_`; see config.ts). */
     toolPrefix: string;
     searchContentBudget?: number;
+    rawFallbackMinNotes?: number;
+    rawFallbackMinScore?: number;
+    rawFallbackMaxPercent?: number;
     searchFirstContentLimit?: number;
     searchFold?: boolean;
 }

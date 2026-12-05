@@ -2,8 +2,8 @@ import path from 'node:path';
 import {readdir} from 'node:fs/promises';
 import {bytes,directory,entry,hash,journal,validId} from './dream-mechanical-journal.js';
 const core = name => import(new URL(name,import.meta.resolve('@harnmem/core')));
-const [{exclusive},{derived},{indexLine}] = await Promise.all([
-    core('home-lock.js'),core('dream-mechanical-derived.js'),core('frontmatter.js')]);
+const [{exclusive},{derived},{indexLine},{recoverAuditTail}] = await Promise.all([
+    core('home-lock.js'),core('dream-mechanical-derived.js'),core('frontmatter.js'),core('generation.js')]);
 // The A rules never come from a mutable file path: the pinned loader hashes the
 // validator's bytes and executes those same bytes, so an edited rule file fails
 // closed instead of silently running. See dream-mechanical-rules.js.
@@ -108,10 +108,11 @@ export function createDreamMechanicalRunner({home,journalDir,scope,project,looku
         return exclusive({home},async()=>{
             const wal=journal(domain,target,ctx);await wal.lease();
             let j=await wal.load();
-            if(undo && j && j.status!=='undone')await wal.reserve(j,'undoing');
             for (const name of ['maintenance.undo.json','maintenance.undo.json.prepare']) {
                 if (await bytes(path.join(home,'state',name))!==null)throw Error('core maintenance recovery required');
             }
+            await recoverAuditTail(home);
+            if(undo && j && j.status!=='undone')await wal.reserve(j,'undoing');
             const sources=await inspect();
             if(j && !undo && j.key!==key)throw Error('runId reused with different items');
             if(undo && !j)throw Error('unknown runId');

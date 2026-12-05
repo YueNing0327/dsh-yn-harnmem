@@ -1,0 +1,1599 @@
+diff -ru baseline/core/SHA256SUMS work/core/SHA256SUMS
+--- baseline/core/SHA256SUMS	1985-10-26 16:15:00.000000000 +0800
++++ work/core/SHA256SUMS	2026-12-05 23:01:30.633284000 +0800
+@@ -10,13 +10,13 @@
+ 084d036c52d9233eb7da199c52edbc6e3e04f59071a72349e1ce262cb6cd52b7  dist/dream-mechanical-derived.js
+ 9553099444f22b48e0bd76732ad0ae3393dee25defc6c8c63a51f05f4612a47c  dist/dream-mechanical-policy.js
+ eb1ff8e3d89b658d2c7e95da1459a668e817b17504886866bbbf5f03d7561829  dist/extract.d.ts
+-ca40fc977eee9a3c177354a034c48f0e2796b2fd6d95eeead578985a941d734d  dist/extract.js
++5b2c5fecccab95a04c2799d8760bf4f01898c671db4524b6ffdbf932a805797e  dist/extract.js
+ 020ac03ac00c2c734fe836458af43e3dd98c3759924aab009c1c25f0ccc12a32  dist/freshness.js
+ 8fb98663b88e7926868e75feef171ac32558b39d2aa94d01844996651b39d6cb  dist/frontmatter.d.ts
+-90466f6bf4fffbea3ea3dd4951b9895ae9731030da756d563ec214314ee743a1  dist/frontmatter.js
++fa79f851034cbcd04ffbc2f4172da69bf5d57881e33fc9233d035e72b54dfd8d  dist/frontmatter.js
+ 409a263f520ad3487e5800d697c9bc35f1c14c1c3359a4cab0f365a9cb7b38d9  dist/generation.js
+ bae3face29c63f87693695eb29302f6edab4977df1455e9efa5765ebf0ba1250  dist/harnmem.d.ts
+-589c8311fa960eefdf9b593079ff28664552a0a99d72bb9a75bf27b7b657e93b  dist/harnmem.js
++ec51220be33d0c4a6bb1f81ec7c04b3b429e1abbe8e75f29914975aea171514e  dist/harnmem.js
+ bf07ec5a29fa398497ba16a48fd84f67992308da33345c90ee8afc61f26e5118  dist/home-layout.d.ts
+ 70f73299cd46c35ebec415cdeeb96b650f30abef68d5875bdad9d0f3031c0f3c  dist/home-layout.js
+ 4d25b81a86ca62ae3b99f28e0cf6436c825513c6de7435e377d2fd9e2acdf3ea  dist/home-lock.js
+@@ -27,12 +27,12 @@
+ 14eaacfd8f9f51bd61c0553d17714cac4b95b3b9f265892658e9504b60cecf1b  dist/index-health.js
+ 6175116c342662d3009e6f67edbf907e3bdb062c6f326349930ede0f69548c96  dist/index-residency.js
+ 5dec9d00a6d48776bf42a9abb26f4a63bdc4aa554cd3698c5227fe8cc0cc8b6f  dist/index-verification.js
+-24569850a2cc8f87965fb9339943bbd28ce69e03e5bdf67199d3e519eff4cf84  dist/index.d.ts
+-68af8c8152352d0f760daee49ba556114d967537ee148b38221a34235705877d  dist/index.js
++d28ca182b660ee98b37eaffecc9a1ca8e68da1e0d4c711c6c98b668b3524401a  dist/index.d.ts
++7211d7aa50d81666353310b404fb4bcc626fd3a16ce79708c5f3bb91416ab3fd  dist/index.js
+ 16b0b2640b2495b8fe29857b580767fb4425de1ec6fd7821a75daf7718e2b406  dist/indexer.d.ts
+ 978b6f10f083aecfd8a108464ca84dcfcf3caf098ab20f51b74e471b31e4a152  dist/indexer.js
+ 2618efe66610abc3f594eee20c972c7949fe38db27c8e31f7209815c0b5bedff  dist/inspect.d.ts
+-cb8b455b66f5f2c8ca39be2714fe6999a1659718cfc1f7be27c0b51e01ae78df  dist/inspect.js
++aaa32c1d31f5899eefa7ccd3bda5a695a1299db3c7d560e899b180cec872b4a9  dist/inspect.js
+ 645ebc48796d84eb63997df83a6860657bf19683c8ffc0a8cdd487d08f919945  dist/lexical-source.d.ts
+ 15029b5a1e4d9b269a7cf90dcc4a4a9757d5443925f96b9cca5ca4ef484b99ac  dist/lexical-source.js
+ 0a85649c8f683b9389968d6203306183af7621ede6604a307d81dc7d47ecd90e  dist/lifecycle-read.js
+@@ -48,10 +48,10 @@
+ 291aa99d2fa7d67669fe1732e454eaf49457335075c32c650c23bf7d315eab71  dist/pool.js
+ 618c922fc0d1b373c61b5b72271f280ffb8a5d7172ffa611c5b0139af8c85245  dist/project.d.ts
+ 9327eb820c12ce927baf3b03f17cc592511eeb3263156b0d94c75ad7c3114784  dist/project.js
+-2511d148dd127f6b9192e4e772117dcac0375631de5386b48e1deed272e21a23  dist/record-policy.js
++de0211b9aea5d4b8108a63bfd4a80ee295dfb5bb18cfdf2a59e4d9110cdcbbb2  dist/record-policy.js
+ ff21bc9f735f6f568622e9378f88d0e3dd93e42138aaeb863a45e985dd33ca71  dist/retire.js
+ c1771b7536079907c06aa5a69a1b14891a0c48f8960349271953506ee641ffc1  dist/retrieval.d.ts
+-2a2fbe8d83b03bd3adc334aadf2ce91e23668b3dc13a1cdff88112294b988d71  dist/retrieval.js
++da497300612aa3cb2cb813dac5c8f0a98a56258f305d2ad78bb5cd2a761d9c89  dist/retrieval.js
+ dbe3d892c850de7aa4e5462e3d446ee225aa04ce1615e6e9f77c9b722858a5a4  dist/shadow-log.js
+ 1c668bf49deb9427b139bd1df29e1fd7bc3bc668fa755b9bafa0ce9123588545  dist/shadow-review.js
+ 339db42a99781b2fb7389ceff45258072e9bdc14e5d17900ae32f77ca0a7513d  dist/shared-layer.js
+@@ -76,7 +76,7 @@
+ 1bc2282dda8951139746813b75955d8b586ffa719dfe895afd3993a05037863c  dist/source-index.js
+ 21c7bbca71bc63aab304a02e3fdf679d4859550006d8808d0cbf54c10ba980f7  dist/source-integrity-roots.js
+ 20d2256f969d775a69f84008ff9571e278e01bbe2eb31830bc1b9ea80ec5d682  dist/source-legacy-ledger.js
+-d41a50c2837d25b360e6d250f0d92859b07921894cdbf156b9798f2516245576  dist/source-notes.js
++7f4573dba51fc8b32937871398fd989a414fcb8de685cfc705fd63f60ea0a864  dist/source-notes.js
+ 6ae5d4b162eda3d06c2f424e190afc8907656b8ba8fe9ffc23323991b7d90e9a  dist/source-policy.js
+ 1a34e10688d23fbaf154b972874072197e403ed1efd4a23cbafd42d9c90e51dd  dist/source-publish-store.d.ts
+ 42bbb0e144ecf02f1d82a51069c03c91c43e479aadc20613278e3765939d1099  dist/source-publish-store.js
+@@ -93,7 +93,7 @@
+ 9a690d881f5e61c5b146f17418d5de9195c34f2dbcc3c00819abe34197b79ba6  dist/text.js
+ ea6b33aded9192def0b835ac181138878ded475ed6f20cb7c4d283e0a18e2027  dist/timing.js
+ 8661012c2572623eaefbad1347cc9fe3e961de2735749e42fc77c008f90ec8b0  dist/trash-expiry.js
+-74bf2ee787079ab6bb2e27cf634b5b7e3786c4b72e180b114c434319ef9ae3ef  dist/types.d.ts
++032ab00853e56f2fb084f312fafd8e212c8f8bb089f5b521a2868c22cd884552  dist/types.d.ts
+ eeec0a57aac207586c9096b2a93cbeba9b59567729c911d4216d53f728a51439  dist/types.js
+ 6a0bf7da30a00753d7691c039be51a96d557da6d7a737a0ee434a62a1973ebb9  dist/util.d.ts
+ 374cfb89570ae568427b91e4cc4827ac63097117dd019b052e8639db8da8dd2d  dist/util.js
+diff -ru baseline/core/dist/extract.js work/core/dist/extract.js
+--- baseline/core/dist/extract.js	1985-10-26 16:15:00.000000000 +0800
++++ work/core/dist/extract.js	2026-12-05 22:31:32.701297600 +0800
+@@ -7,10 +7,11 @@
+  * See `assets.ts` for the file contract and `prompts/README.md` for the format.
+  */
+ import { parseModelObject } from './model-json.js';
++import { createHash } from "node:crypto";
+ import { promises as fs } from "node:fs";
+ import { join } from "node:path";
+ import { aliasesOf, evidenceRefs } from "./metadata.js";
+-import { fillPrompt, loadPromptAsset, deployDefaultAssets } from "./assets.js";
++import { fillPrompt, loadPromptAsset, readAssetRaw, parsePromptAsset, deployDefaultAssets } from "./assets.js";
+ import { readTextIfExists, resolveHome } from "./util.js";
+ 
+ /** Extraction output budget bounds (tokens). */
+@@ -23,18 +24,20 @@
+ export function extractMaxTokens(_digestChars, cap = 4096, slots = 6) {
+     return Math.min(cap, 256 + 640 * Math.min(6, Math.max(1, slots)));
+ }
+-export const DEFAULT_EXTRACT_PROMPT = `You extract durable memory from a coding-assistant session transcript.
++export const DEFAULT_EXTRACT_PROMPT = `You extract durable memory from a session transcript. Sessions come from two kinds of work: software-engineering sessions with a coding assistant, and personal-assistant sessions about everyday life (trips, purchases, health, work, hobbies, people). Extract durable knowledge of both kinds.
+ Return JSON only: {"memories": [ {"title": string, "description": string (one sentence, <=160 chars), "content": string (markdown, 3-12 lines), "type": "user"|"feedback"|"project"|"reference", "scope": "user"|"project", "category": string, "tags": string[], "entities": string[], "importance": number (0-10), "confidence": number (0-1), "links": string[] (existing memory ids only), "supersedes": string[], "evidence": string[] (role@turn-N), "evidenceRefs": [{"session": string, "seq": number}], "aliases": string[]} ]}
+ 
+ Rules:
+-1. Only durable, reusable knowledge: user identity/preferences/workflow constraints (type user), corrections and lessons that change future behavior (type feedback; always include **Why:** and **How to apply:** lines in content), project architecture/decisions/conventions/facts (type project), external pointers/URLs/docs (type reference).
+-2. Do NOT store: transient task state, code that is in the repo, facts already covered by AGENTS.md/project docs, secrets, or anything the user did not state or confirm.
+-3. Same language as the user's conversation (Chinese stays Chinese).
+-4. Every entry needs an Observation Date from the transcript; put it as the first line of content: "Observed: YYYY-MM-DD".
+-5. Avoid duplicating existing memories (see list). If related, link by id instead of restating.
+-6. Exhaustive extraction: cover every distinct durable fact in the digest; do not stop after the first topic. Max 6 entries.
+-7. If nothing is durable, return {"memories": []}.
+-8. Never invent ids, versions, numbers or dates.`;
++1. Engineering knowledge: user identity/preferences/workflow constraints (type "user"); corrections and lessons that change future behavior (type "feedback"; always include **Why:** and **How to apply:** lines in content); project architecture/decisions/conventions/facts (type "project"); external pointers/URLs/docs (type "reference").
++2. Personal facts: facts the user states about themselves — places they visited or plan to visit, purchases and counts, people and pets they mention, dates, health and routine details, preferences and habits — are durable personal facts; store them as type "user", even when they are one-off or conversational.
++3. Assistant-provided concrete facts the user may ask about later (how many subjects a study had, how much something costs, what a place or product is called) are type "reference".
++4. Do NOT store: transient task state, code that is in the repo, facts already covered by AGENTS.md/project docs, or secrets. Store only what the transcript supports; never invent.
++5. Same language as the user's conversation (Chinese stays Chinese).
++6. Every entry needs an Observation Date from the transcript; put it as the first line of content: "Observed: YYYY-MM-DD".
++7. Avoid duplicating existing memories (see list). If related, link by id instead of restating.
++8. Exhaustive extraction: cover every distinct durable fact in the digest; do not stop after the first topic. Max 6 entries.
++9. If nothing is durable, return {"memories": []}.
++10. Never invent ids, versions, numbers or dates.`;
+ export const DEFAULT_CONSOLIDATE_PROMPT = `You consolidate a personal memory store into a topical digest.
+ Return JSON only: {"digest": {"title": string, "content": string (markdown, <=40 lines), "sources": string[] (memory ids)}}
+ Merge overlapping facts, resolve contradictions in favor of the newest observation, drop stale details, keep concrete numbers and dates. Do not invent facts.`;
+@@ -43,17 +46,79 @@
+  * second, inline constant last. Returns the parsed asset so callers can use the
+  * stable system text and fill the user template with data.
+  */
++// The installed v1 default was copied to <home> by older releases. Treat
++// only that exact default as a legacy default, not as a custom override.
++const legacyExtractAsset = "95c52ba32d3fd40069cba46bf618cd6c3ea6202681d72431dc7c38997a64c22b";
+ export function resolvePrompt(home, name, fallbackSystem) {
+-    const asset = loadPromptAsset(home, name);
++    const raw = name === "extract" ? readAssetRaw(home, "prompts/extract.md") : null;
++    const asset = name !== "extract" ? loadPromptAsset(home, name) :
++        raw && createHash("sha256").update(raw.text, "utf8").digest("hex") !== legacyExtractAsset
++            ? parsePromptAsset(name, raw.text, raw.source) : null;
+     if (asset && asset.system.trim())
+         return asset;
+     return { name, version: 0, system: fallbackSystem, user: null, source: "(built-in)" };
+ }
++export const EXTRACT_WINDOW = "head-tail-12000/1200";
++export const LEGACY_EXTRACT_WINDOW = "tail-6000/1200";
++const DIGEST_CHARS = 12000, LINE_CHARS = 1200;
++const tailBudgetOf = maxChars => Math.floor(maxChars * 0.6);
+ /** Build the bounded transcript digest sent to the extraction model. */
+-export function buildDigest(messages, maxChars = 6000) {
+-    return digestBatch(messages, maxChars).text;
++export function buildDigest(messages, maxChars, window = EXTRACT_WINDOW) {
++    return extractionDigest(messages, undefined, window, maxChars).text;
++}
++function extractionDigest(messages, session, window = EXTRACT_WINDOW, maxChars) {
++    if (window === LEGACY_EXTRACT_WINDOW) return digestBatchLegacy(messages, maxChars ?? 6000, session);
++    if (window !== EXTRACT_WINDOW) throw Error("unknown extraction window");
++    return digestBatch(messages, maxChars ?? DIGEST_CHARS, session);
++}
++function digestLine(message, text) {
++    const marked = Number.isSafeInteger(message.seq) && message.seq >= 0;
++    return `${marked ? `[turn ${message.seq}] ` : ""}${message.role}: ${text.slice(0, LINE_CHARS)}`;
+ }
+ function digestBatch(messages, maxChars, session) {
++    // Head+tail packing: reserve 40% of the budget for the oldest turns and 60%
++    // for the newest ones, so early-session facts are not evicted by long tails.
++    const entries = [];
++    for (let i = 0; i < messages.length; i++) {
++        const message = messages[i];
++        const prefix = message.role;
++        const text = (message.text ?? "").replace(/\s+/g, " ").trim();
++        if (!text)
++            continue;
++        const [ref] = evidenceRefs([{ session, seq: message.seq }]);
++        const line = digestLine(message, text);
++        entries.push({ line, ref, role: prefix, verified: message.evidenceVerified !== false });
++    }
++    const tailBudget = tailBudgetOf(maxChars);
++    const headBudget = maxChars - tailBudget;
++    const picked = new Set();
++    let tailUsed = 0;
++    for (let i = entries.length - 1; i >= 0; i--) {
++        const e = entries[i];
++        if (tailUsed + e.line.length > tailBudget)
++            break;
++        picked.add(i); tailUsed += e.line.length + 1;
++    }
++    let headUsed = 0;
++    for (let i = 0; i < entries.length; i++) {
++        if (picked.has(i))
++            continue;
++        const e = entries[i];
++        if (headUsed + e.line.length > headBudget)
++            break;
++        picked.add(i); headUsed += e.line.length + 1;
++    }
++    const chosen = [...picked].sort((a, b) => a - b);
++    const refs = [];
++    for (const i of chosen) {
++        const e = entries[i];
++        if (e.ref)
++            refs.push({ ...e.ref, role: e.role, verified: e.verified });
++    }
++    const text = chosen.map((i) => entries[i].line).join("\n");
++    return { text, refs, lineCount: chosen.length };
++}
++function digestBatchLegacy(messages, maxChars, session) {
+     const refs = [];
+     const lines = [];
+     let used = 0;
+@@ -75,6 +140,24 @@
+     }
+     return { text: lines.join("\n"), refs, lineCount: lines.length };
+ }
++/** Longest fitting prefix before the first rejected row. No uncovered middle. */
++export function extractionDigestPrefix(messages) {
++    const lengths = [];
++    const tailBudget = tailBudgetOf(DIGEST_CHARS);
++    const headBudget = DIGEST_CHARS - tailBudget;
++    let total = 0, tail = 0, split = 0;
++    for (const m of messages) {
++        const text = m.text.replace(/\s+/g, " ").trim();
++        const length = text ? digestLine(m, text).length + 1 : 0;
++        lengths.push(length);
++        total += length;
++        tail += length;
++        // A packed side pays for its inter-line separators, not a trailing LF.
++        while (tail > tailBudget + 1) tail -= lengths[split++];
++        if (total > DIGEST_CHARS + 1 || total - tail > headBudget + 1) return messages.slice(0, lengths.length - 1);
++    }
++    return messages.slice();
++}
+ /** Existing-memory list for dedupe context: `[id] (type) title — description`. */
+ export function buildExistingList(existing, max = 8) {
+     return existing
+@@ -273,7 +356,7 @@
+     const startedAt = Date.now();
+     if (!llm)
+         return { records: [], responseStatus: 'no-llm' };
+-    const { text: digest, refs, lineCount } = digestBatch(input.messages, 6000, input.sessionId);
++    const { text: digest, refs, lineCount } = extractionDigest(input.messages, input.sessionId, input.digestWindow);
+     const digestChars = digest.length;
+     if (digestChars < (config.write?.minDigestChars ?? 500))
+         return { records: [], responseStatus: 'digest-too-small' };
+@@ -340,7 +423,7 @@
+     const request = {
+         // Caller hint only: adapters fall back to prompt.length when absent.
+         meta: { digestChars },
+-        system: `${asset.system}\nExtend the output schema and examples above with evidenceRefs and aliases. The session is ${JSON.stringify(input.sessionId ?? null)}. In [turn N], N is the event sequence number, not a conversation turn number. Do not use N to infer conversation length. Every memory supported by marked lines must include 1–3 locators copied from those lines as evidence: ["role@turn-N"] or evidenceRefs: [{"session": session, "seq": N}]. For example, [turn 1234] user: ... becomes "user@turn-1234". If only unmarked lines support the memory, use []. Never invent locators. Required field on each memory: "aliases": string[]. Copy short alternative user phrasings supported by the transcript, e.g. {"title":"原文区","aliases":["会话备份放哪"]}. Use [] without a supported phrasing.`,
++        system: `${asset.system}\n${asset.system === DEFAULT_EXTRACT_PROMPT ? "" : "Extend the output schema and examples above with evidenceRefs and aliases. "}The session is ${JSON.stringify(input.sessionId ?? null)}. In [turn N], N is the event sequence number, not a conversation turn number. Do not use N to infer conversation length. Every memory supported by marked lines must include 1–3 locators copied from those lines as evidence: ["role@turn-N"] or evidenceRefs: [{"session": session, "seq": N}]. For example, [turn 1234] user: ... becomes "user@turn-1234". If only unmarked lines support the memory, use []. Never invent locators. Required field on each memory: "aliases": string[]. Copy short alternative user phrasings supported by the transcript, e.g. {"title":"原文区","aliases":["会话备份放哪"]}. Use [] without a supported phrasing.`,
+         prompt: input.evidenceOnly ? userPrompt+'\nResolve only the following pending slots using supported event coordinates. Copy the slot key into pendingKey, even if you rewrite the title. Omit unrelated memories: '+JSON.stringify(input.evidenceOnly) : userPrompt,
+         temperature: 0,
+         purpose: 'extraction',
+@@ -484,4 +567,4 @@
+     // Copy shipped prompt/data defaults on first run so users have editable copies.
+     deployDefaultAssets(home);
+ }
+-//# sourceMappingURL=extract.js.map
+\ No newline at end of file
++//# sourceMappingURL=extract.js.map
+diff -ru baseline/core/dist/frontmatter.js work/core/dist/frontmatter.js
+--- baseline/core/dist/frontmatter.js	1985-10-26 16:15:00.000000000 +0800
++++ work/core/dist/frontmatter.js	2026-12-05 21:26:00.597256400 +0800
+@@ -442,6 +442,7 @@
+ }
+ /** Human-readable index line, e.g. `- [Title](mem_x.md) 📌 — description`. */
+ export function indexLine(record) {
++    if (record.sensitive || sensitiveText(record)) return `- [敏感记忆](${recordFileName(record.id)})`;
+     record = redactFields(record);
+     const pin = record.pinned ? " 📌" : "";
+     const type = record.type ? `[${record.type}] ` : "";
+diff -ru baseline/core/dist/harnmem.js work/core/dist/harnmem.js
+--- baseline/core/dist/harnmem.js	1985-10-26 16:15:00.000000000 +0800
++++ work/core/dist/harnmem.js	2026-12-05 23:00:22.170737000 +0800
+@@ -8,7 +8,7 @@
+ import { freshness } from './freshness.js';
+ import { promises as fs } from "node:fs";
+ import { join } from "node:path";
+-import {literalFields, redactFields, writable, entryDisabled} from './record-policy.js';
++import {literalFields, redactFields, redactText, writable, entryDisabled} from './record-policy.js';
+ import { poolOf, validatePool } from './pool.js';
+ import { rulePoolFit } from './pool-quota.js';
+ import { HARNMEM_API_VERSION } from "./types.js";
+@@ -25,6 +25,21 @@
+ import { deployDefaultAssets, loadSynonymGroups } from "./assets.js";
+ import { sha256Hex, dayKey, newMemoryId, parseTimestamp, readTextIfExists, withTimeout, } from "./util.js";
+ import { resolveHome } from './home-layout.js';
++const normalizedTitle = title => title.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
++const titleDigest = title => sha256Hex(normalizedTitle(title));
++// A checkpoint pending slot keeps an immutable matching hash and a display-only
++// title. Legacy rows carry the raw title; never let it reach another audit row.
++function safeSlot(slot) {
++    if (!slot || typeof slot !== 'object') return slot;
++    const raw = typeof slot.title === 'string' ? slot.title : '';
++    return {...slot,
++        titleHash: /^[a-f0-9]{64}$/.test(slot.titleHash ?? '') ? slot.titleHash : titleDigest(raw),
++        title: redactText(raw)};
++}
++export function safeCheckpoint(cp) {
++    if (!cp || typeof cp !== 'object' || !Array.isArray(cp.pending)) return cp;
++    return {...cp, pending: cp.pending.map(safeSlot)};
++}
+ import { sharedRecords, sharedWriter } from './shared-layer.js';
+ 
+ import { lifecycleRecord } from './lifecycle-read.js';
+@@ -291,7 +306,7 @@
+             if (aliasTarget) {
+                 if (!this.config.sharedDir || !/^mem_[A-Za-z0-9_-]+$/.test(aliasTarget)) return null;
+                 const found = await this.store.findRecord(aliasTarget);
+-                if (!found || found.record.status !== 'active' || found.shard.scope !== 'user' || found.record.sensitive || ['project','decision','permission','config'].includes(found.record.category) || !['user','feedback'].includes(found.record.type) || /权限|授权|配置|设置|桌面|项目|决策|permission|config|desktop|project|decision/i.test([found.record.title,found.record.description,found.record.content,...(found.record.aliases??[])].join(' '))) return null;
++                if (!found || found.record.status !== 'active' || found.shard.scope !== 'user' || found.record.sensitive || ['project','decision','permission','config'].includes(found.record.category) || !['user','feedback'].includes(found.record.type) || /权限|授权|配置|(?:安全|系统|审批|沙箱)设置|决策|\b(?:permission|config|decision)\b/i.test([found.record.title,found.record.description,found.record.content,...(found.record.aliases??[])].join(' '))) return null;
+                 const aliases = aliasesOf([...(found.record.aliases || []),...input.aliases]);
+                 if (!aliases.includes(input.aliases[0])) return null;
+                 await this.store.writeRecord(found.shard,{...found.record,aliases:redactFields(aliases)});
+@@ -955,7 +970,7 @@
+         writable(this.config);
+         let result, last;
+         try {
+-            last = await this.extractCheckpoint(input.sessionId ?? this.session.id);
++            last = safeCheckpoint(await this.extractCheckpoint(input.sessionId ?? this.session.id));
+             result = await this.sessionEndRecorded(input, last);
+         }
+         catch (error) {
+@@ -1048,11 +1063,12 @@
+             const prepared = input.prepareExtraction ? await input.prepareExtraction(messages) : messages;
+             const extractionMessages = prepared.filter(m => this.session.coveredMessages?.get(m.seq) !== m.text);
+             if (!extractionMessages.length) return skip('already_recorded');
+-            const existing = await this.existingRefs(buildDigest(extractionMessages));
++            const existing = await this.existingRefs(buildDigest(extractionMessages, undefined, input.digestWindow));
+             // The attempt owns its own deadline and abort channel, so a late
+             // response can never be parsed or written after we stop waiting.
+             const extractionResult = await runExtractionAttempt(this.config.llm, this.config, {
+                 messages: extractionMessages,
++                digestWindow: input.digestWindow,
+                 requireVerifiedEvidence: input.requireVerifiedEvidence,
+                 sessionId,
+                 existing,
+@@ -1089,7 +1105,8 @@
+             const writeErrors = [];
+             const ambiguousKeys = new Set();
+             for (const [index,memory] of (truncated ? [] : extracted).entries()) {
+-                const title=memory.title.normalize('NFKC').trim().toLowerCase().replace(/\s+/g,' ');
++                const title=normalizedTitle(memory.title);
++                const titleHash=titleDigest(title);
+                 const bodyHash = sha256Hex(memory.content);
+                 const identity=sha256Hex(JSON.stringify([sessionId,range,memory.type,title,bodyHash]));
+                 const refs = evidenceRefs(memory.evidenceRefs);
+@@ -1107,7 +1124,9 @@
+                         ref.seq >= slot.range[0] && ref.seq <= slot.range[1]);
+                     return slot.range[0] <= range[1] && range[0] <= slot.range[1];
+                 });
+-                const exact = compatible.filter(slot => slot.title === title);
++                // Immutable identity is the normalized-title digest; the stored
++                // `title` is display-only and may already be masked.
++                const exact = compatible.filter(slot => slot.titleHash !== undefined ? slot.titleHash === titleHash : slot.title === title);
+                 // 0.4.36 slots contain only a full-version hash. For those,
+                 // accept unchanged metadata or an explicit key; never guess a body.
+                 let matches;
+@@ -1182,7 +1201,7 @@
+                 }
+                 catch (err) {
+                     if (err?.code==='ERR_EVIDENCE_REQUIRED') {
+-                        pending.set(key,{key,title:item?.title??title,type:memory.type,range:item?.range??range,batchKey:item?.batchKey??batchKey,bodyHash:item?.bodyHash ?? bodyHash,summaryHash:item?.summaryHash ?? sha256Hex(memory.description.replace(/^Summary: /u, '')),claimHash:item?.claimHash ?? sha256Hex(JSON.stringify([memory.type,memory.title,memory.description,memory.content])),rounds:item?.rounds??1});
++                        pending.set(key,{key,title:item?.title??redactText(memory.title),titleHash:item?.titleHash??titleHash,type:memory.type,range:item?.range??range,batchKey:item?.batchKey??batchKey,bodyHash:item?.bodyHash ?? bodyHash,summaryHash:item?.summaryHash ?? sha256Hex(memory.description.replace(/^Summary: /u, '')),claimHash:item?.claimHash ?? sha256Hex(JSON.stringify([memory.type,memory.title,memory.description,memory.content])),rounds:item?.rounds??1});
+                         evidenceErrors.push({index,code:err.code});
+                     } else writeErrors.push({index,code:err?.code ?? 'ERR_EXTRACT_WRITE'});
+                 }
+diff -ru baseline/core/dist/index.d.ts work/core/dist/index.d.ts
+--- baseline/core/dist/index.d.ts	1985-10-26 16:15:00.000000000 +0800
++++ work/core/dist/index.d.ts	2026-12-05 21:29:29.439820800 +0800
+@@ -3,6 +3,9 @@
+ export { isCurrentlyValid } from "./retrieval.js";
+ export declare function lockHome<T>(store:{home:string}, fn:()=>Promise<T>, recover:false):Promise<T>;
+ export * from './lexical-source.js';
++export declare function redactTextV1(text: string): string;
++export declare function credentialField(key: unknown, value: unknown): boolean;
++export declare function redactedEntries<K extends string | symbol>(keys: K[]): [K, string | symbol][];
+ export { HarnMem, type SessionStartInput } from "./harnmem.js";
+ export type { BudgetConfig, ConsolidateOptions, ConsolidationReport, ContextBlock, ContextReason, HarnMemConfig, ExtractLlmConfig, ExtractResult, ExtractStatus, DedupeSuggestion, ForgetResult, GovernanceConfig, HarnessId, ImportOptions, ImportRecord, ImportResult, LlmFn, LlmRequest, LlmResponse, MemoryCategory, MemoryRecord, MemoryScope, MemorySource, MemoryStatus, MemoryType, ReadOptions, ReadResult, RestoreResult, RetrievalConfig, SearchHit, SearchOptions, SearchResult, ScoreParts, SessionEndInput, Stats, TranscriptMessage, WriteAction, WriteConfig, WriteInput, WriteResult, } from "./types.js";
+ export { HARNMEM_API_VERSION } from "./types.js";
+diff -ru baseline/core/dist/index.js work/core/dist/index.js
+--- baseline/core/dist/index.js	1985-10-26 16:15:00.000000000 +0800
++++ work/core/dist/index.js	2026-12-05 22:27:24.358242200 +0800
+@@ -5,7 +5,8 @@
+     if (pkg.name !== '@harnmem/core' || pkg.version !== expected) throw Error('incompatible source core');
+ }
+ export { exclusive as lockHome } from './home-lock.js';
+-export {redactText,redactFields,sensitiveText} from './record-policy.js';
++export {redactText,redactTextV1,redactFields,sensitiveText,credentialField,redactedEntries} from './record-policy.js';
++export { EXTRACT_WINDOW, LEGACY_EXTRACT_WINDOW, extractionDigestPrefix, buildDigest } from "./extract.js";
+ export { lexicalProfile, sourceTermBag, bm25TermScore, lexicalEvidence, compareLexical, createLexicalCollection } from './lexical-source.js';
+ export { HarnMem } from "./harnmem.js";
+ export { sharedRecords } from './shared-layer.js';
+diff -ru baseline/core/dist/inspect.js work/core/dist/inspect.js
+--- baseline/core/dist/inspect.js	1985-10-26 16:15:00.000000000 +0800
++++ work/core/dist/inspect.js	2026-12-05 21:26:00.645335200 +0800
+@@ -642,7 +642,7 @@
+         const rows = [];
+         for (const snapshot of snapshots) {
+             for (const record of snapshot.records) {
+-                rows.push(this.row(record, snapshot.shard, names, snapshot.sizes.get(record.id) ?? 0));
++                if (!record.sensitive) rows.push(this.row(record, snapshot.shard, names, snapshot.sizes.get(record.id) ?? 0));
+             }
+         }
+         if (options.includeInactive !== false && requested !== 'shared') {
+@@ -650,7 +650,7 @@
+             for (const {record, bytes} of await this.#store.readTrash()) {
+                 const shard = this.#store.shardRef(record.scope, record.project);
+                 if ((requested !== 'all' && requested !== shard.name) || seen.has(record.id)) continue;
+-                rows.push(this.row(record, shard, names, bytes));
++                if (!record.sensitive) rows.push(this.row(record, shard, names, bytes));
+                 seen.add(record.id);
+             }
+         }
+@@ -686,6 +686,7 @@
+         if (!found)
+             return null;
+         const { snapshot, record } = found;
++        if (record.sensitive) return null;
+         const shared = snapshot.shard.scope === "shared";
+         const filePath = shared ? join(this.sharedDir, recordFileName(record.id)) : this.#store.recordPath(snapshot.shard, record.id);
+         const raw = shared && !snapshot.sizes.get(record.id) ? null : committedView(this.#store,shared ? this.sharedDir : undefined).optional(filePath);
+@@ -713,7 +714,7 @@
+                 if (!next || seen.has(next.record.id))
+                     break;
+                 seen.add(next.record.id);
+-                chain.push(this.row(next.record, next.shard, names, next.size));
++                if (!next.record.sensitive) chain.push(this.row(next.record, next.shard, names, next.size));
+                 cursor = next.record;
+             }
+             memory.history = chain;
+@@ -728,7 +729,7 @@
+         const registry = await this.registry();
+         return this.renderContext(options, projectNameMap(registry));
+     }
+-    /** Verbatim private MEMORY.md or an in-memory index for the shared layer. */
++    /** Safe index projection from records, not historical MEMORY.md bytes. */
+     async indexText(options = {}) {
+         return stableRead(this.#store,this.sharedDir,()=>this.#indexText(options));
+     }
+@@ -744,12 +745,14 @@
+                 const text = lines.length ? lines.join("\n") + "\n" : "";
+                 return { shard: "shared", label: "shared", path: "shared (in memory)", text, bytes: Buffer.byteLength(text, "utf8") };
+             }
++            const lines = snapshot.records.filter(r => r.status === "active").map(indexLine);
++            const text = snapshot.indexText == null ? "" : ["# Memory Index", "", ...lines, ""].join("\n");
+             return {
+                 shard: snapshot.shard.name,
+                 label: this.labelOf(snapshot.shard, names),
+                 path: posix(relative(this.home, this.#store.indexFile(snapshot.shard))),
+-                text: snapshot.indexText ?? "",
+-                bytes: snapshot.indexBytes,
++                text,
++                bytes: Buffer.byteLength(text, "utf8"),
+             };
+         });
+         const text = parts.length === 0
+diff -ru baseline/core/dist/record-policy.js work/core/dist/record-policy.js
+--- baseline/core/dist/record-policy.js	1985-10-26 16:15:00.000000000 +0800
++++ work/core/dist/record-policy.js	2026-12-05 22:10:53.756441100 +0800
+@@ -11,12 +11,13 @@
+         p.description.slice(0,400) === record.description ? p : null;
+ }
+ 
++// Frozen r2r3.20 projection: use only to verify old checkpoint hashes.
+ const SENSITIVE_PATTERNS = [
+     /(api[_-]?key|secret|password|passwd|token|credential)\s*[:=]\s*\S{8,}/i,
+     /(身份证|护照|银行卡|信用卡)\D{0,6}\d{6,}/,
+     /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+ ];
+-export function redactText(text) {
++export function redactTextV1(text) {
+     // The existing PEM rule identifies a header. Mask the key material it introduces too.
+     text = text.replace(/-----BEGIN ([A-Z ]*PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/g, '[已脱敏]');
+     for (const pattern of SENSITIVE_PATTERNS) {
+@@ -27,22 +28,138 @@
+     }
+     return text;
+ }
++
++const MASK = '[已脱敏]';
++const KNOWN_CREDENTIAL_PATTERNS = [
++    /(?<![A-Za-z0-9_-])(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)(?![A-Za-z0-9_-])/g,
++    /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/g,
++];
++const URI_USERINFO_PATTERN = /\b([a-z][a-z0-9+.-]{1,15}:\/\/[^\/\s:@"'<>]+:)([^\/\s"'<>]+)(@[^\/\s@"'<>]+)/gi;
++const AUTH_HEADER_PATTERN = /(["']?authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)[ \t]+)([A-Za-z0-9._~+\/-]+=*)/gi;
++const BEARER_PATTERN = /(\bBearer[ \t]+)([A-Za-z0-9._~+\/-]+=*)/gi;
++const AUTH_PLACEHOLDER = /^(?:\.{2,}|[xX]{3,}|(?:__|--)?redacted(?:__|--)?|placeholder|token|bearer_token|access_token|jwt|(?:your|example|dummy|sample|mock|fake|test|placeholder)[_-](?:(?:access|auth|bearer|api|test)[_-])?(?:token|key|credential|jwt|here)(?:[_-]here)?|insert[_-]token[_-]here)$/i;
++const PII_PATTERN = /(身份证|护照|银行卡|信用卡)(\D{0,6})(\d{6,})/g;
++const STRONG_FIELD = /^(?:(?:[A-Za-z0-9_-]*[_-])?(?:api[_-]?key|secret|password|passwd|credential)|(?:access|auth|bearer|refresh|session|id|csrf|xsrf|oauth|api|client|private|secret|service|personal|pat|bot|app|user|login|jwt)[_-]?token)$/i;
++const STRONG_CAMEL_FIELD = /^[a-z][A-Za-z0-9]*(?:ApiKey|Secret|Password|Passwd|Credential)$|^(?:access|auth|bearer|refresh|session|id|csrf|xsrf|oauth|api|client|private|secret|service|personal|pat|bot|app|user|login|jwt)Token$/;
++const FIELD_ASSIGNMENT_PATTERN = /(?<![A-Za-z0-9_-])(["']?)([A-Za-z0-9_-]*?(?:api[_-]?key|secret|password|passwd|credential|token))\1(\s*(?<![=!<>])[:=](?!=)\s*)(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|(\S+))/gi;
++const CODE_OR_TEMPLATE_QUOTED = /^(?:\[已脱敏\]|\$\{[^}]+\}|\{\{[^}]+\}\}|<[A-Za-z][A-Za-z0-9_ -]{1,40}>)$/;
++const CODE_OR_TEMPLATE_UNQUOTED = /^(?:\[已脱敏\]|\$\{[^}]+\}|\{\{[^}]+\}\}|<[A-Za-z][A-Za-z0-9_ -]{1,40}>|[A-Za-z_$][\w$.]*\([A-Za-z0-9_$,."'[\]]*\)?|[A-Za-z_$][\w$.]*\[[^\]]+\]|(?:process\.env|import\.meta\.env|os\.environ|os\.getenv|Deno\.env|Bun\.env|env|config|cfg|options|opts|req|res|ctx|this|self|props|params|state|form|input|args)\.[A-Za-z_$][\w$.]*|string|number|boolean|undefined|null|unknown|any|void|never|object|symbol|bigint)$/i;
++
++function splitBareTrailing(raw) {
++    let end = raw.length;
++    while (end > 0) {
++        const ch = raw[end - 1];
++        if (',;，。；！？'.includes(ch)) { end--; continue; }
++        const open = ch === ')' ? '(' : ch === ']' ? '[' : ch === '}' ? '{' : '';
++        if (open && !raw.slice(0, end - 1).includes(open)) { end--; continue; }
++        break;
++    }
++    return [raw.slice(0, end), raw.slice(end)];
++}
++
++function looksLikeTokenCredential(val) {
++    if (val.length < 8 || /[^\x21-\x7E]/.test(val)) return false;
++    if (/^[0-9a-f]{16,}$/i.test(val) && /\d/.test(val) && /[a-f]/i.test(val)) return true;
++    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val)) return true;
++    if (/^\d{8,}$/.test(val)) return true;
++    const hasLower = /[a-z]/.test(val), hasUpper = /[A-Z]/.test(val), hasDigit = /\d/.test(val), hasSym = /[!@#$%^&*+=~/?:]/.test(val);
++    if (hasLower && hasUpper && hasDigit) return true;
++    if (hasDigit && hasSym) return true;
++    if (val.length >= 16 && hasDigit && (hasLower || hasUpper)) {
++        const transitions = (val.match(/(?:[A-Za-z](?=\d)|\d(?=[A-Za-z]))/g) ?? []).length;
++        if (transitions >= 3) return true;
++    }
++    return false;
++}
++
++export function redactText(text) {
++    // The existing PEM rule identifies a header. Mask the key material it introduces too.
++    text = text.replace(/-----BEGIN ([A-Z ]*PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/g, MASK);
++    text = text.replace(URI_USERINFO_PATTERN, (_, head, pass, tail) => pass === MASK ? head + pass + tail : head + MASK + tail);
++    text = text.replace(/([?&](?:access[_-]?token|token|api[_-]?key|password|secret|credential)=)[^&#\s"'<>]+/gi, '$1' + MASK);
++    text = text.replace(AUTH_HEADER_PATTERN, (match, prefix, val) => AUTH_PLACEHOLDER.test(val) ? match : prefix + MASK);
++    text = text.replace(BEARER_PATTERN, (match, prefix, val) =>
++        AUTH_PLACEHOLDER.test(val) || (val.length < 20 && !/\d|[._~+\/-]/.test(val)) ? match : prefix + MASK);
++    for (const pattern of KNOWN_CREDENTIAL_PATTERNS) text = text.replace(pattern, MASK);
++    text = text.replace(FIELD_ASSIGNMENT_PATTERN, (match, keyQuote, key, sep, dq, sq, bare, offset, full) => {
++        const quoted = dq !== undefined || sq !== undefined;
++        const [val, trailing] = quoted ? [dq ?? sq, ''] : splitBareTrailing(bare);
++        const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : '';
++        if (!val || val === MASK) return match;
++        if (quoted ? CODE_OR_TEMPLATE_QUOTED.test(val) : CODE_OR_TEMPLATE_UNQUOTED.test(val)) return match;
++        const before = full.slice(Math.max(0, offset - 16), offset);
++        const isVarDeclCopy = !quoted && /(?:^|[\s;{(])(?:const|let|var)\s+$/.test(before) && /^[A-Za-z_$][A-Za-z_]*$/.test(val);
++        if (STRONG_FIELD.test(key) || STRONG_CAMEL_FIELD.test(key)) {
++            if (isVarDeclCopy || (!quoted && /^(?:\+\+|--)[\w$.]+$/.test(val))) return match;
++            return keyQuote + key + keyQuote + sep + quote + MASK + quote + trailing;
++        }
++        if (/^token$/i.test(key) && !isVarDeclCopy && looksLikeTokenCredential(val)) {
++            return keyQuote + key + keyQuote + sep + quote + MASK + quote + trailing;
++        }
++        return match;
++    });
++    text = text.replace(/((?:密码|口令|令牌|密钥)(?:[ \t]*[:=：][ \t]*|[ \t]+)|(?<![\w-])(?:password|passwd|secret|credential|api[_-]?key|token)[ \t]+)(?![ \t:=：])(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"'，。；,;<>]+))/gi, (match,prefix,dq,sq,bare) => {
++        const [value,trailing] = bare === undefined ? [dq ?? sq,''] : splitBareTrailing(bare);
++        if (!value || value === MASK || AUTH_PLACEHOLDER.test(value) || CODE_OR_TEMPLATE_QUOTED.test(value) || (bare && CODE_OR_TEMPLATE_UNQUOTED.test(value))) return match;
++        if (/^token\b/i.test(prefix) && !looksLikeTokenCredential(value)) return match;
++        const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : '';
++        // A space without assignment is also normal prose. Keep common
++        // words/discussions unless quoted, or the value has a credential shape.
++        if (bare && !/[:=：]/.test(prefix) && !looksLikeTokenCredential(value) && !/\d|[!@#$%^&*+=~_/]/.test(value)) return match;
++        return prefix + quote + MASK + quote + trailing;
++    });
++    text = text.replace(PII_PATTERN, (_, label, gap) => label + gap + MASK);
++    return text;
++}
++const EXPLICIT_FIELD = key => STRONG_FIELD.test(key) || STRONG_CAMEL_FIELD.test(key) || /(?:密码|口令|令牌|密钥)$/.test(key);
++export function credentialField(key, value) {
++    if (typeof key !== 'string' || value === undefined || value === null) return false;
++    if (typeof value === 'string') {
++        if (!value || value === MASK || CODE_OR_TEMPLATE_QUOTED.test(value)) return false;
++        if (EXPLICIT_FIELD(key)) return true;
++        // A bare "token" key is weak: keep normal prose/code out of the mask.
++        return /^token$/i.test(key) && (looksLikeTokenCredential(value) ||
++            /^[A-Za-z0-9_-]{8,}$/.test(value) && !/^(?:max_length_|length_|[a-z]+Token$)/.test(value));
++    }
++    // Numbers, arrays and objects have no text shape to inspect. An explicit
++    // credential parent key protects the whole value, not only its leaves.
++    return EXPLICIT_FIELD(key) || /^token$/i.test(key);
++}
++// Reserve every independently redacted key before resolving collisions so that
++// normal keys keep their names and no legal value is overwritten.
++export function redactedEntries(keys) {
++    const entries = keys.map(key => {
++        if (typeof key !== 'string') return [key,key];
++        // A suffix attached to a previously masked key is part of its safe name.
++        const suffix = key.match(/^(.*\[已脱敏\])(#\d+)$/s);
++        return [key,suffix ? redactText(suffix[1])+suffix[2] : redactText(key)];
++    });
++    const reserved = new Set(entries.map(([, key]) => key)), used = new Set();
++    return entries.map(([original, key]) => {
++        let name = key;
++        if (used.has(key)) {
++            let suffix = 2;
++            do { name = key + '#' + suffix++; } while (reserved.has(name) || used.has(name));
++        }
++        used.add(name);
++        return [original, name];
++    });
++}
+ export function redactFields(value) {
+     if (typeof value === 'string') return redactText(value);
+     if (Array.isArray(value)) return value.map(redactFields);
+     if (!value || typeof value !== 'object') return value;
+-    return Object.fromEntries(Reflect.ownKeys(value).map(k => [typeof k === 'string' ? redactText(k) : k, redactFields(value[k])]));
+-}
+-function looksSensitive(text) {
+-    return SENSITIVE_PATTERNS.some((pattern) => pattern.test(text));
++    return Object.fromEntries(redactedEntries(Reflect.ownKeys(value)).map(([k, key]) => [key,
++        credentialField(k,value[k]) ? MASK : redactFields(value[k])]));
+ }
+ export function sensitiveText(value) {
+-    if(typeof value === 'string') return looksSensitive(value);
+-    return Boolean(value && typeof value === 'object' && Object.entries(value).some(([key,item])=>looksSensitive(key) || sensitiveText(item)));
++    if (typeof value === 'string') return redactText(value) !== value;
++    return Boolean(value && typeof value === 'object' && Object.entries(value).some(([key, item]) =>
++        sensitiveText(key) || credentialField(key,item) || sensitiveText(item)));
+ }
+ export function entryDisabled() {
+     throw Object.assign(Error('该入口已停用'), {code:'ERR_ENTRY_DISABLED'});
+ }
+ export function writable(config) {
+     if(config?.readOnly) throw Error('HarnMem is read-only');
+-}
++}
+\ No newline at end of file
+diff -ru baseline/core/dist/retrieval.js work/core/dist/retrieval.js
+--- baseline/core/dist/retrieval.js	1985-10-26 16:15:00.000000000 +0800
++++ work/core/dist/retrieval.js	2026-12-05 21:26:00.556093300 +0800
+@@ -173,7 +173,7 @@
+         const history = {...eligible, mode:'history'};
+         for (const {index, shard, records} of layers) {
+             const visible = doc => inShard(doc, shard) && this.isEligible(doc, history) &&
+-                (opts.includeSensitive === true || !doc.sensitive) && doc.validFrom <= now;
++                (this.deps.allowSensitive === true || !doc.sensitive) && doc.validFrom <= now;
+             for (const old of index.docs) {
+                 if (old.status !== 'superseded' || !old.supersededBy || !matchesAlias(old, key) || !visible(old)) continue;
+                 let doc = old;
+@@ -264,8 +264,8 @@
+             if (!inShard(record, shard) || record.id !== candidate.id || record.status !== candidate.doc.status ||
+                 (snapshot && (!this.isEligible(record, eligible) || record.updated !== candidate.doc.updated))) continue;
+             const sensitive = candidate.doc.sensitive === true || record?.sensitive === true;
+-            if (sensitive && opts.includeSensitive !== true) {
+-                results.push({id: candidate.doc.id, title: sensitiveText(candidate.doc.title) ? "[敏感标题]" : candidate.doc.title, sensitive: true});
++            if (sensitive && this.deps.allowSensitive !== true) {
++                results.push({id: candidate.doc.id, title: "[敏感标题]", sensitive: true});
+                 continue;
+             }
+             const snippet = extractSnippet(record.content, 400);
+@@ -351,12 +351,13 @@
+         if (!shard) {
+             const records = sharedRecords(this.deps.config.sharedDir);
+             const record = records.find(r=>r.id === id);
+-            if (record) return {record, backlinks:sharedIndex(records,this.deps.config).backlinks(id)};
++            if (record) return record.sensitive ? {record:{id,sensitive:true},backlinks:[]} : {record, backlinks:sharedIndex(records,this.deps.config).backlinks(id)};
+             return null;
+         }
+         let record = await this.deps.store.readRecord(shard, id);
+         if (!record)
+             return null;
++        if (record.sensitive) return {record:{id,sensitive:true},backlinks:[]};
+         const index = await this.deps.index.get(shard);
+         const result = { record, backlinks: index.backlinks(id) };
+         if (opts.includeHistory) {
+@@ -365,7 +366,7 @@
+             const seen = new Set();
+             while (cursor && !seen.has(cursor.id)) {
+                 seen.add(cursor.id);
+-                chain.push(cursor);
++                if (!cursor.sensitive) chain.push(cursor);
+                 if (!cursor.supersededBy)
+                     break;
+                 const next = await this.deps.store.findRecord(cursor.supersededBy);
+@@ -390,6 +391,7 @@
+                         bestVersion = candidate;
+                 }
+             }
++            if (bestVersion?.sensitive) return {record:{id:bestVersion.id,sensitive:true},backlinks:[]};
+             if (bestVersion)
+                 result.record = bestVersion;
+             else
+diff -ru baseline/core/dist/source-notes.js work/core/dist/source-notes.js
+--- baseline/core/dist/source-notes.js	1985-10-26 16:15:00.000000000 +0800
++++ work/core/dist/source-notes.js	2026-12-05 21:26:00.572117500 +0800
+@@ -102,9 +102,9 @@
+   shards(){return shards}
+   rankAuthored(layers,terms,eligible){for(const layer of layers)layer.records=groups.get(layer.shard.name).records;return super.rankAuthored(layers,terms,eligible)}
+  }
+- const retriever=new SnapshotRetriever({config:{...config,sharedDir:undefined},index:{get:async s=>indexes.get(s)},store,getProjectId:()=>t.c.domain,loadSynonyms:()=>t.s.synonyms??new Map()});
++ const retriever=new SnapshotRetriever({allowSensitive:t.sensitive===true,config:{...config,sharedDir:undefined},index:{get:async s=>indexes.get(s)},store,getProjectId:()=>t.c.domain,loadSynonyms:()=>t.s.synonyms??new Map()});
+  const query=bounded(args.query,2048);
+- const result=await retriever.search({query,limit,scope:args.scope??'all',includeArchived:args.include_archived===true,includeSensitive:t.sensitive,...(args.entity?{entity:String(args.entity).toLowerCase()}:{}),...(t.historical?{asOf:t.at}:{}),debug:true});
++ const result=await retriever.search({query,limit,scope:args.scope??'all',includeArchived:args.include_archived===true,...(args.entity?{entity:String(args.entity).toLowerCase()}:{}),...(t.historical?{asOf:t.at}:{}),debug:true});
+  const hits=result.results.map(h=>rows.get(h.id)).filter(Boolean);
+  // Post-read adjudication uses the authorized ranking, never the legacy refusal.
+  if(postRead)return {abstained:false,lowConfidence:false,hits};
+diff -ru baseline/core/dist/types.d.ts work/core/dist/types.d.ts
+--- baseline/core/dist/types.d.ts	1985-10-26 16:15:00.000000000 +0800
++++ work/core/dist/types.d.ts	2026-12-05 21:33:19.768912100 +0800
+@@ -114,7 +114,6 @@
+     tokensEstimate: number;
+ }
+ export interface SearchOptions {
+-    includeSensitive?: boolean;
+     /** Project full body from the same committed record used for the excerpt. */
+     includeContent?: boolean;
+     /** Project evidence coordinates from the same visible record, on request only. */
+@@ -260,7 +259,7 @@
+     includeHistory?: boolean;
+ }
+ export interface ReadResult {
+-    record: Omit<MemoryRecord,"scope"> & {scope: MemoryScope | "shared"};
++    record: (Omit<MemoryRecord,"scope"> & {scope: MemoryScope | "shared"}) | {id: string; sensitive: true};
+     /** Ids of records that link to this one. */
+     backlinks: string[];
+     /** Older versions when `includeHistory` is true. */
+diff -ru baseline/plugin/SHA256SUMS work/plugin/SHA256SUMS
+--- baseline/plugin/SHA256SUMS	1985-10-26 16:15:00.000000000 +0800
++++ work/plugin/SHA256SUMS	2026-12-05 23:01:30.644287200 +0800
+@@ -1,6 +1,6 @@
+ 6a6129e52ccdd0d2037d44a8431838e4e327fc2ade458845e422416fa4a7ec0b  cordis.patch.yml
+-31fa90b6c0453087b0a4313d2234fa332cd0286f3a01ec0df373b42ff3c59d84  dist/archive.js
+-5bb32f58a66cfe3a1e0154a855842019e894bbeca91cff97307f31be4ea76b6f  dist/checkpoint-bridge.js
++b736188f4128debadb20b5f0706112a2b11beffd1e1fab407100b9c9c670eea0  dist/archive.js
++b6a10e4a4807f7f14712d86810694432f1f3b8071ed8db50f6fc84520702a745  dist/checkpoint-bridge.js
+ 3fd3831b86b2b9f12b22edec0b8f1beac573902ae399b569ce3a25685bf1fee0  dist/client.js
+ 77a47d9869e0f918508d469bda2630e752e15d13acf7f5809a342c1d9b3134cb  dist/config.d.ts
+ e9776ea89fb3140307bb397482416f715af7003a6e265308b0c7d647263c318f  dist/config.js
+@@ -23,8 +23,8 @@
+ 13710e25913744f0e8ecf9a7a57e2a5768d3e1a7759615c197ece2625b3577f2  dist/dream-scheduler.js
+ 11a3e7452c085e8c6a2a7ce3b09079eb5c919a6953cc42be89d2f9c5158796a1  dist/dream-service.js
+ 6f8a4d982e3cf15e93e8a7bed3d5285cdf1979c2c900be0a98cd223fd7932feb  dist/dream-signals.js
+-08a49e93d5e051404e7990e9107fc5ecce77dfcf25e88780464a4513078d3a06  dist/dream.js
+-c866d92bc4c9bfe197aa2cc74b0d06d33a8de175b90124f84092c1a860a023b2  dist/extraction-source.js
++5dccb16f7cfa36d764c4043f514c0cb41c7e2e0a61092fd7740849b170a1c4ae  dist/dream.js
++333e4ff3cf7e19030a380e41e7194cf5c6473f425662c8ee270b9b65ed2f4346  dist/extraction-source.js
+ 867f4fb7906aea963c3ba2c685fb382d24c76549d43ad41a1fd0380b57a3d8b5  dist/host.d.ts
+ efb9e52aabbcb8202e50f2858759b7c9fe8009072124d04324359d42433c19a0  dist/host.js
+ 18d7bd4a31e9694c6b1a5318ec77030b0630ba5a417e624b8d35192255140c12  dist/hot-audit.js
+@@ -39,8 +39,8 @@
+ 712dca944b58a4c763e707589ee779b6bafd645b639aab72a66684b454b0aaa2  dist/maintenance.js
+ f7d953cbeec5e5e7c254ea4078bb4d6bf6912b247083fb22da95a1f7f9bd49d5  dist/mount.js
+ 3a3775735e28c56ec90025b7ad46b6cf6599e72379d702d503718b2748452cdf  dist/panel-api.d.ts
+-20db9d80a93b8abead3d7d61ccda4a91c5f77e13f9d786fb52f8798d60db2e43  dist/panel-api.js
+-30fb19739a2a2a411495c9c42d77a413f84cf8cb7ea60219b56bd69e737a330e  dist/query-evidence.js
++7194e09326613f1e9360e1b4843287f39a0f0e7ee2f189df64a46bf90a4dfb01  dist/panel-api.js
++91464af02b7b586d3c2e21926661a17a2e118c5660dbaece8132cbb30fb27489  dist/query-evidence.js
+ d29bc57613f38bea57c3053593ccadfa989e0b9cb6c6cae2d128a3f18cef0709  dist/raw-channel.js
+ d4f4ad33223d7be49900126702e50463d5d1e18020ac5c2b2ddf475a626c975d  dist/raw-cli.js
+ 676bd8e865b25724ff8e43955cd42438e43bac3ab78b117c6030571dbcedf524  dist/raw-layer.js
+@@ -50,7 +50,7 @@
+ 9e023b8b9506c3f71201d83a8f3a259841fbeb508921761f6d573c65035dc807  dist/raw-recovery.mjs
+ 5547607022be98315ca3b50c691d5a540f041ebe12ac103d10415574312e4b2b  dist/raw-segments.js
+ dee9c8f2bc68f2724233be2fb8498e2c72f46d0a6d78ba9ba689562f796c553f  dist/raw-status.js
+-8b90932e410d236db0858406dbec40eca99922c5c83206025410ee710fe553ee  dist/redaction.js
++212c71439616c05c4b8643aa40c47da2ec5720d0aea3571c481e8da96f9efb33  dist/redaction.js
+ d60e6c378f258d94f5f518cd3019bf7a033f1d96030299ad794db32d116a77c0  dist/rule-trigger.js
+ 0221cb829d20583b2cf41b7e1336a13687b9a1c89fe6b009a48ce7e7e6996f7d  dist/search-fallback.js
+ b8bebac4b93f500da1fa504088baa322053d8e056fc69248e594fa03d771bda0  dist/search-fold.js
+@@ -66,6 +66,6 @@
+ 7089e5d7a639abafb739544c5b3ff5523737d8514b52355c2f3b74d031a458c0  dist/source-production-host.js
+ c48ae871ce3eb0bb79d37ca5d142b5518498ba873ab5d9990d1f445cdb8326d7  dist/source-tools.js
+ 5ec6d06b150839e47504a7947b2d108e91abc78ed8d1d93ca5b9617b65fb1b84  dist/tools.d.ts
+-c69668ddbe10c11e5e1d14a011219a7d817ec60e6850d725f4c3000e8895d16f  dist/tools.js
++b06afb1c4d4192f64d2258b40875836cbad837012c9dd9afb231662d220a5341  dist/tools.js
+ 82af6c800ae241809bf790c9ae19423fbf4bae04b7f53507707cf8597e1c8eea  LICENSE
+ 5be990fcde266582ca2615a65998457d196c7a74ecb4dfccb369976631769b48  package.json
+diff -ru baseline/plugin/dist/archive.js work/plugin/dist/archive.js
+--- baseline/plugin/dist/archive.js	1985-10-26 16:15:00.000000000 +0800
++++ work/plugin/dist/archive.js	2026-12-05 22:11:14.026836600 +0800
+@@ -88,7 +88,7 @@
+     if (typeof blocks === 'string') return blocks;
+     return Array.isArray(blocks) ? blocks.filter(b => b && b.type === 'text').map(b => b.text).join('\n') : '';
+ }
+-export async function readArchive(paths, session, evidence = false, budget) {
++export async function readArchive(paths, session, evidence = false, budget, strictDream = false) {
+     let header, sensitiveHeader = false;
+     const bySeq = new Map();
+     for (const file of paths || []) {
+@@ -100,9 +100,11 @@
+             if (e.type === 'session') {
+                 if ((budget?.verbatim || e.id) && e.id !== session) throw new Error('archive session mismatch: ' + session);
+                 if (budget?.verbatim && header && header.projectId !== e.projectId) throw Error('archive project changed');
+-                sensitiveHeader ||= e.sensitive === true;
++                if (strictDream && (e.id !== session || (header && (header.cwd !== e.cwd || header.projectId !== e.projectId)))) throw Error('ambiguous dream archive');
++                sensitiveHeader ||= e.sensitive === true || (strictDream && Boolean(e.parentSession || e.delegationDepth > 0 || e.origin === 'subagent'));
+                 if (!header || e.origin === 'subagent') header = e;
+             } else if (Number.isSafeInteger(e.seq) && e.seq >= 0) {
++                if (strictDream && bySeq.has(e.seq)) throw Error('ambiguous dream coordinate');
+                 // Background digest/dream consumers retain their original name-only projection.
+                 if (evidence) {
+                     if (budget?.verbatim && bySeq.has(e.seq)) throw Error('duplicate archive coordinate');
+@@ -529,8 +531,11 @@
+         const content = d.message?.content ?? d.content;
+         const blocks = Array.isArray(content) ? content.filter(part => part?.type === 'text') : null;
+         const body = blocks ? (blocks.length === 1 ? blocks[0].text : null) : content;
+-        if (typeof body !== 'string' || !body.trim() || /\x00|已脱敏|harnmem:hot-index|HarnMem memory \(cross-harness; stable snapshot\)/iu.test(body) || redactRawText(body) !== body) continue;
+-        rows.set(event.seq, {time, day, role, text:body});
++        if (typeof body !== 'string' || !body.trim() || /\x00|harnmem:hot-index|HarnMem memory \(cross-harness; stable snapshot\)/iu.test(body)) continue;
++        const text = redactRawText(body);
++        if (!text.replace(/\[已脱敏\]/g, '').trim()) continue;
++        const redactedSpans = Array.from(text.matchAll(/\[已脱敏\]/g), m => ({start:m.index, end:m.index + m[0].length, placeholder:m[0]}));
++        rows.set(event.seq, redactedSpans.length ? {time, day, role, text, redacted:true, redactedSpans} : {time, day, role, text});
+     }
+     return rows;
+ }
+@@ -700,14 +705,14 @@
+  *
+  * Two independent privacy rules apply, because this surface is model-facing:
+  *  - a sensitive *archive* is terminal: coordinates stay, no segment, no fallback;
+- *  - a sensitive *memory* keeps the located segment's shape but loses its text.
++ *  - a sensitive *memory* returns only its id and sensitivity, without opening evidence.
+  * Text from another project's raw archive is withheld for the same reason the
+  * read tool withholds it: a coordinate alone does not grant cross-project text.
+  */
+ export async function auditMemory(record, options) {
+     const opts = options || {};
+     const { id, title, description, content } = record;
+-    const memorySensitive = record?.sensitive === true;
++    if (record.sensitive === true) return {memory:{id,sensitive:true},status:'blocked-sensitive',evidence:[],memorySensitive:true};
+     const window = Number.isSafeInteger(opts.window) ? Math.max(0, Math.min(4, opts.window)) : SEGMENT_WINDOW;
+     const memo = new Map();
+     const memory = { id, title, description, content }, evidence = [];
+@@ -776,7 +781,7 @@
+             continue;
+         }
+         const unlocked = flagged && opts.sensitive === true && sameSession;
+-        const denyText = Boolean(memorySensitive || (flagged && !unlocked) || (!sameSession && (!inProject || source==='archive')));
++        const denyText = Boolean((flagged && !unlocked) || (!sameSession && (!inProject || source==='archive')));
+         const segment = timeline.slice(Math.max(0, i - window), i + window + 1)
+             .map(event => denyText ? { seq: event.seq, type: event.type, time: event.time } : normalizeEvent(event))
+             .map(({ seq, type, time, text, reasoning }) => ({
+@@ -785,8 +790,7 @@
+                 ...(reasoning ? { reasoning: denyText ? null : clip(reasoning) } : {}),
+             }));
+         const row = { ...ref, status: 'located', source, segment };
+-        if (memorySensitive) row.redacted = 'memory-sensitive';
+-        else if (flagged && !unlocked) row.redacted = 'archive-sensitive';
++        if (flagged && !unlocked) row.redacted = 'archive-sensitive';
+         else if (!sameSession && (!inProject || source==='archive')) row.redacted = 'cross-session';
+         evidence.push(row);
+     }
+@@ -794,7 +798,6 @@
+         memory,
+         status: !evidence.length ? 'no-evidence' : evidence.every(e => e.status === 'located') ? 'located' : 'missing-evidence',
+         evidence,
+-        ...(memorySensitive ? { memorySensitive: true } : {}),
+     };
+ }
+ 
+diff -ru baseline/plugin/dist/checkpoint-bridge.js work/plugin/dist/checkpoint-bridge.js
+--- baseline/plugin/dist/checkpoint-bridge.js	1985-10-26 16:15:00.000000000 +0800
++++ work/plugin/dist/checkpoint-bridge.js	2026-12-05 22:27:24.334211600 +0800
+@@ -4,6 +4,8 @@
+ import {dirname,join} from 'node:path';
+ import {TranscriptDigest} from './digest.js';
+ import {redactRawText} from './redaction.js';
++import {redactTextV1,EXTRACT_WINDOW,LEGACY_EXTRACT_WINDOW,extractionDigestPrefix,buildDigest} from '@harnmem/core';
++import {legacyWitness} from './extraction-source.js';
+ 
+ const schema='dsh-authorized-window/1';
+ const maxInvalidAttempts = 3; // Initial attempt plus two retries.
+@@ -17,7 +19,14 @@
+ const marked=m=>Number.isSafeInteger(m.seq)&&m.seq>=0&&['user','assistant','tool'].includes(m.role)&&typeof m.text==='string'&&!!m.text.trim();
+ const skipped=reason=>({status:'skipped',added:[],updated:[],merged:[],superseded:[],suggested:0,skipped:0,skipReason:reason});
+ function windowAt(all,seq){const d=new TranscriptDigest();for(const m of all){if(m.seq>seq)break;d.add(m)}return d.snapshot()}
+-function anchor(id,all,from,through){return {schema,from,through,prefix:key(id,all.filter(m=>m.seq<=through))}}
++// Historical prefixes hash source tuples, not the model prompt. New proofs
++// bind both policy and packing while preserving that coverage invariant.
++function windowPrefix(id,all,through,window){
++    const rows=all.filter(m=>m.seq<=through);
++    return window === undefined ? key(id,rows) : createHash('sha256').update(JSON.stringify([schema,2,window,id,rows.map(tuple)])).digest('hex');
++}
++function anchor(id,all,from,through,window=EXTRACT_WINDOW){return {schema,redaction:2,window,from,through,prefix:windowPrefix(id,all,through,window)}}
++const packing=window=>window.window??LEGACY_EXTRACT_WINDOW;
+ function lines(raw){return raw.split(/\r?\n/).filter(s=>s.trim()).map(s=>JSON.parse(s.replace(/^﻿/,'')))}
+ async function stat(p,dir){let s;try{s=await lstat(p)}catch(e){if(e.code==='ENOENT')return false;throw e}
+     if(s.isSymbolicLink()||(dir?!s.isDirectory():!s.isFile()||s.nlink!==1))throw Error('unsafe checkpoint component');return true}
+@@ -31,23 +40,39 @@
+ }
+ const success=r=>r.status==='done'||r.coverageStatus==='done';
+ const validCP=c=>c?.version===2&&/^[a-f0-9]{64}$/.test(c.batchKey)&&Array.isArray(c.pending)&&Array.isArray(c.acceptedKeys);
+-function verifiedWindow(id, all, window) {
+-    return window?.schema === schema && Number.isSafeInteger(window.from) && Number.isSafeInteger(window.through) &&
++// Pending slots keep an immutable title digest for matching and a redacted,
++// display-only title. Legacy rows carry the raw title; sanitize before any new
++// audit row or embedded gap repeats it.
++const titleDigest=title=>createHash('sha256').update(title.normalize('NFKC').trim().toLowerCase().replace(/\s+/g,' ')).digest('hex');
++const safeSlot=slot=>{
++    if(!slot||typeof slot!=='object')return slot;
++    const raw=typeof slot.title==='string'?slot.title:'';
++    return {...slot,titleHash:/^[a-f0-9]{64}$/.test(slot.titleHash??'')?slot.titleHash:titleDigest(raw),title:redactRawText(raw)};
++};
++const safeGap=gap=>({...gap,...(Array.isArray(gap?.pending)?{pending:gap.pending.map(safeSlot)}:{})});
++const safeCheckpoint=cp=>{
++    if(!cp||typeof cp!=='object'||!Array.isArray(cp.pending))return cp;
++    return {...cp,pending:cp.pending.map(safeSlot),...(Array.isArray(cp.sourceGaps)?{sourceGaps:cp.sourceGaps.map(safeGap)}:{})};
++};
++function verifiedWindow(id, all, window, legacy) {
++    if (window?.window !== undefined && (window.redaction !== 2 || ![EXTRACT_WINDOW,LEGACY_EXTRACT_WINDOW].includes(window.window))) return false;
++    const rows = window?.redaction === 2 ? all : window?.redaction === undefined ? legacy : null;
++    return !!rows && window?.schema === schema && Number.isSafeInteger(window.from) && Number.isSafeInteger(window.through) &&
+         window.from >= -1 && window.from <= window.through && (window.through === -1 || all.some(m => m.seq === window.through)) &&
+-        anchor(id, all, window.from, window.through).prefix === window.prefix;
++        windowPrefix(id, rows, window.through, window.window) === window.prefix;
+ }
+ // sourceWindow is contiguous coverage. scanWindow is the last successful
+ // model window if an older interval remains open, and owns batchKey/pending.
+-function sourcePlan(id, all, cp) {
++function sourcePlan(id, all, cp, legacy) {
+     const coverage = cp.sourceWindow, scanned = cp.scanWindow ?? coverage;
+     const gaps = cp.sourceGaps ?? [];
+-    if (!verifiedWindow(id, all, coverage) || !verifiedWindow(id, all, scanned) ||
++    if (!verifiedWindow(id, all, coverage, legacy) || !verifiedWindow(id, all, scanned, legacy) ||
+         scanned.through < coverage.through || scanned.through < 0 ||
+-        key(id, windowAt(all, scanned.through)) !== cp.batchKey || !Array.isArray(gaps) ||
+-        gaps.some(gap => !verifiedWindow(id, all, gap?.window) || gap.window.through > scanned.through ||
++        key(id, windowAt(scanned.redaction === 2 ? all : legacy, scanned.through)) !== cp.batchKey || !Array.isArray(gaps) ||
++        gaps.some(gap => !verifiedWindow(id, all, gap?.window, legacy) || gap.window.through > scanned.through ||
+             (gap.kind === 'coverage' ? gap.window.from < coverage.through : gap.kind !== 'supplement')) ||
+         (scanned.through !== coverage.through && !gaps.some(gap => gap.kind === 'coverage' && gap.window.from === coverage.through))) return null;
+-    return {coverage, scanned, gaps};
++    return {coverage, scanned, gaps:gaps.map(safeGap)};
+ }
+ function matching(id,rows,n,hash){
+     const ring=new TranscriptDigest(),tail=[];
+@@ -61,17 +86,15 @@
+     const source=new Map(all.map(m=>[m.seq,m]));
+     for(const rows of [...groups,...(groups.length>1?[groups.flat()]:[]),all]){
+         const w=matching(id,rows,n,cp.batchKey);if(!w)continue;
+-        if(!w.every(m=>{const s=source.get(m.seq);return s&&s.role===m.role&&s.text===redactRawText(m.text)}))continue;
++        if(!w.every(m=>{const s=source.get(m.seq);return s&&s.role===m.role&&s.text===redactTextV1(m.text)}))continue;
+         if(new Set(w.map(m=>m.seq)).size!==w.length)continue;
+         return Math.max(...w.map(m=>m.seq));
+     }return null;
+ }
+-// Match core digestBatch's 6000 UTF-16 budget and 1200 chars per message.
+-// Take the oldest fitting prefix; core's default tail clipping must not eat an
+-// unseen coordinate before a newly committed cursor.
+-export function chunk(rows){let used=0;const out=[];for(const m of rows){const line='[turn '+m.seq+'] '+m.role+': '+m.text.replace(/\s+/g,' ').trim().slice(0,1200);if(used+line.length>6000)break;out.push(m);used+=line.length+1}return out}
++// Only advance across the contiguous prefix that actually fits D's 40/60 split.
++export const chunk=extractionDigestPrefix;
+ async function auditRows(store,id){const file=store.path('state','audit.jsonl');if(!await stat(dirname(file),true)||!await stat(file,false))return [];return lines(await readFile(file,'utf8')).filter(r=>r.session===id&&(!r.harness||r.harness==='dsh'))}
+-async function plan(state,all){
++async function plan(state,all,legacy){
+     const {engine,sessionId:id}=state,store=engine.store;
+     const rows=await auditRows(store,id), ledger=rows.filter(r=>r.kind==='extract');
+     const row=ledger.findLast(r=>r.checkpoint||success(r));
+@@ -91,15 +114,18 @@
+     const cp=last.checkpoint, b=cp?.sourceWindow;
+     if(!success(last)||!validCP(cp))return blocked('unverifiable_checkpoint');
+     if (b) {
+-        const source = sourcePlan(id, all, cp);
++        const source = sourcePlan(id, all, cp, legacy);
+         if (!source) return blocked('source_prefix_changed');
+         const from = cp.pending.length && !cp.supplemented ? source.scanned.from : source.scanned.through;
+         return {cp, rows, ...source, retry:invalidRetry(rows, cp, from)};
+     }
+-    const through=prove(id,all,archive.groups,last);if(through===null)return blocked('no_exact_source_witness');
++    const through=legacy && prove(id,legacy,archive.groups,last);if(through==null)return blocked('no_exact_source_witness');
+     const w=windowAt(all,through),batchKey=key(id,w);
+-    if(cp.pending.length&&batchKey!==cp.batchKey)return blocked('unmapped_pending_window');
+-    const meta=anchor(id,all,-1,through), mapped={...cp,batchKey,sourceWindow:meta};
++    if(cp.pending.length&&key(id,windowAt(legacy,through))!==cp.batchKey)return blocked('unmapped_pending_window');
++    // Capture legacy write IDs before the re-anchored audit row changes lookup order.
++    const acceptedRecords=cp.pending.length && !cp.acceptedRecords && typeof engine.legacyWindowWrites==='function'
++        ? [...engine.legacyWindowWrites(id,cp.batchKey)].map(id=>({id})) : cp.acceptedRecords;
++    const meta=anchor(id,all,-1,through,LEGACY_EXTRACT_WINDOW), mapped=safeCheckpoint({...cp,batchKey,sourceWindow:meta,...(acceptedRecords?{acceptedRecords}:{})});
+     // The target key describes the authorized prefix only, never today's tip.
+     await state.extractionFrame.check();
+     await store.audit({ts:Date.now(),kind:'extract',harness:'dsh',session:id,status:cp.pending.length?'failed':'done',coverageStatus:'done',reason:'source_checkpoint_mapped',messages:w.length,userMessages:w.filter(m=>m.role==='user').length,pendingCount:cp.pending.length,added:0,updated:0,merged:0,suggested:0,superseded:0,skipped:0,checkpoint:mapped});
+@@ -112,14 +138,16 @@
+     if(!engine.config.write?.autoExtract)return engine.sessionEnd(input);
+     const all=frame.all,tip=all.at(-1)?.seq;
+     if(!all.length||!all.every((m,i)=>marked(m)&&(!i||all[i-1].seq<m.seq)))throw Error('invalid source coordinates');
+-    const p=await engine.store.exclusive(()=>plan(state,all));
++    const legacy=legacyWitness(frame);
++    const p=await engine.store.exclusive(()=>plan(state,all,legacy));
+     if(p.blocked)return skipped('checkpoint_unmapped');
+     const {cp, coverage, scanned} = p;
+     const gaps = [...(p.gaps ?? [])];
+     let retry = p.retry, from = scanned?.through ?? -1, through = tip, prepared;
+     const supplement = Boolean(cp?.pending.length && !cp.supplemented);
+-    let isolated = false;
++    let isolated = false, digestWindow = EXTRACT_WINDOW;
+     if (supplement) {
++        digestWindow = packing(scanned);
+         from = scanned.from;
+         through = scanned.through;
+         prepared = !scanned.incremental ? windowAt(all, through) : all.filter(m => m.seq > from && m.seq <= through);
+@@ -127,9 +155,10 @@
+     let supplementing = supplement;
+     while (retry.window) {
+         const saved = retry.window;
+-        if (saved.from !== from || saved.through <= from || !verifiedWindow(id, all, saved) ||
+-            (supplementing && saved.through !== through)) return skipped('checkpoint_unmapped');
++        if (saved.from !== from || saved.through <= from || !verifiedWindow(id, all, saved, legacy) ||
++            (supplementing && (saved.through !== through || packing(saved) !== digestWindow))) return skipped('checkpoint_unmapped');
+         if (retry.attempts < maxInvalidAttempts) {
++            digestWindow = packing(saved);
+             through = saved.through;
+             if (!prepared) prepared = all.filter(m => m.seq > from && m.seq <= through);
+             break;
+@@ -138,12 +167,13 @@
+         // Keep exhaustion auditable. New successful windows carry the hole or
+         // the legacy evidence slots, plus a separate scan cursor.
+         gaps.push({kind:supplementing ? 'supplement' : 'coverage', window:saved,
+-            reason:'all_invalid', attempts:retry.attempts, ...(supplementing ? {pending:cp.pending} : {})});
++            reason:'all_invalid', attempts:retry.attempts, ...(supplementing ? {pending:cp.pending.map(safeSlot)} : {})});
+         from = saved.through;
+         through = tip;
+         prepared = undefined;
+         isolated = true;
+         supplementing = false;
++        digestWindow = EXTRACT_WINDOW;
+         retry = invalidRetry(p.rows, cp ?? null, from);
+     }
+     if (!retry.window && !supplementing && from >= tip) return skipped(cp?.pending.length ? 'supplement_exhausted' : 'already_extracted');
+@@ -155,16 +185,23 @@
+     }
+     // An invocation-local receiver preserves core's actual store, model and
+     // session; no temporary mutation of the engine shared with tools/threads.
+-    const run=Object.create(engine), tag=anchor(id,all,from,through),expected=cp??null;
+-    tag.incremental=true;
++    const run=Object.create(engine), tag=anchor(id,all,from,through,digestWindow),expected=cp??null;
++    tag.incremental=supplementing ? !!scanned.incremental : true;
+     if (isolated && cp?.pending.length) run.extractCheckpoint = async () => ({...cp, pending:[]});
++    else if (supplementing) {
++        // Core matches the current safe batchKey to enter evidence-only mode.
++        // Keep durable CAS/retry identity bound to the original checkpoint.
++        const batchKey=key(id,windowAt(all,through));
++        run.extractCheckpoint=async()=>safeCheckpoint({...cp,batchKey});
++        if (batchKey!==cp.batchKey && typeof engine.legacyWindowWrites==='function')
++            run.legacyWindowWrites=(sessionId)=>engine.legacyWindowWrites(sessionId,cp.batchKey);
++    }
+     // Apply original admission to the full authorized transcript once. A first
+     // chunk may itself contain fewer users than the admitted transcript.
+     if(!scanned && !isolated){
+         const admission=input.messages;
+         if(admission.filter(m=>m.role==='user' && m.text.trim()).length<(engine.config.write.minUserMessages??3))return skipped('too_few_messages');
+-        const tail=chunk([...admission].reverse());
+-        const size=tail.map(m=>'[turn '+m.seq+'] '+m.role+': '+m.text.replace(/\s+/g,' ').trim().slice(0,1200)).join('\n').length;
++        const size=buildDigest(admission).length;
+         if(size<(engine.config.write.minDigestChars??500))return skipped('digest_too_small');
+     }
+     const write={...engine.config.write,minUserMessages:0,minDigestChars:0};
+@@ -186,6 +223,7 @@
+             const current = invalidRetry(await auditRows(engine.store,id), expected, from);
+             if (current.attempts !== retry.attempts) throw Error('retry allowance changed during extraction');
+             if (res.checkpoint) {
++                res.checkpoint = safeCheckpoint(res.checkpoint);
+                 const firstHole = gaps.find(gap => gap.kind === 'coverage');
+                 res.checkpoint.sourceWindow = firstHole ? coverage ?? anchor(id,all,-1,-1) : tag;
+                 if (firstHole) res.checkpoint.scanWindow = tag;
+@@ -201,7 +239,7 @@
+     await frame.check();
+     // The authorized frame (raw/ownEvents) rebuilds this window on the next
+     // checkpoint, so a too-short window need not be journaled (r2r3.15).
+-    return run.sessionEnd({...input,messages,sourceRebuildable:true,requireVerifiedEvidence:true,prepareExtraction:async mm=>{
++    return run.sessionEnd({...input,messages,digestWindow,sourceRebuildable:true,requireVerifiedEvidence:true,prepareExtraction:async mm=>{
+         await frame.check();if(!prepared)return mm;
+         return prepared;
+     }});
+diff -ru baseline/plugin/dist/dream.js work/plugin/dist/dream.js
+--- baseline/plugin/dist/dream.js	1985-10-26 16:15:00.000000000 +0800
++++ work/plugin/dist/dream.js	2026-12-05 22:50:44.790467800 +0800
+@@ -1,7 +1,8 @@
+ import { promises as fs } from 'node:fs';
+ import { join, relative, isAbsolute, sep } from 'node:path';
+ import { randomUUID, createHash } from 'node:crypto';
+-import { archives, readArchive } from './archive.js';
++import { archives, readArchive, rawOwners, validCoordinate } from './archive.js';
++import {redactRawText} from './redaction.js';
+ import {redactFields} from '@harnmem/core';
+ 
+ export const explicitAlias = s => /^(?:记住[，,：:]?\s*)?(mem_[\w-]+)\s*(?:的别名是|又名|也叫|alias:)\s*([\p{L}\p{N}_-]{1,32})$/iu.exec(s);
+@@ -76,18 +77,20 @@
+     try { return valid(JSON.parse(text)) ? 'valid' : 'corrupt'; } catch { return 'corrupt'; }
+ }
+ // Called under the home lock. Keep damaged bytes for review before retrying.
+-async function publishReceipt(file,value,valid) {
++async function publishReceipt(file,value,valid,authorize,onPublished) {
+     const status=await receiptState(file,valid);
+     if(status==='valid') return 'valid';
+     const tmp=file+'.'+randomUUID()+'.tmp';
+     try {
+         await fs.writeFile(tmp,JSON.stringify(value)+'\n',{flag:'wx',flush:true});
++        if(authorize && !await authorize()) return 'denied';
+         if(status==='corrupt') await fs.rename(file,file+'.'+randomUUID()+'.corrupt');
+         await fs.rename(tmp,file);
++        onPublished?.();
+         return status;
+     } finally {await fs.rm(tmp,{force:true});}
+ }
+-export async function pendingAuto(root) {
++async function pendingAuto(root) {
+     const reviewed=join(root,'reviewed'), judged=join(root,'judged'), done=new Set();
+     const autoCandidates=[],unreadable=[],corrupt=[];
+     for (const name of await receiptFiles(judged)) {
+@@ -100,14 +103,17 @@
+     }
+     return {autoCandidates,unreadable,...(corrupt.length?{corrupt}:{})};
+ }
+-async function judgeAuto(engine,root,input) {
++async function judgeAuto(engine,root,input,prove,publication,onPublished,onAuthorized) {
+     const {receipt,verdict,memoryId}=input??{};
+     if(typeof receipt!=='string'||!['stored','dropped'].includes(verdict)) throw Error('invalid judge');
+     if(!validDecision(input,receipt)) throw Error('invalid judge.memoryId for '+verdict);
+     const reviewed=join(root,'reviewed');
+-    if(!(await receiptFiles(reviewed)).includes(receipt) || !await autoCandidate(reviewed,receipt)) throw Error('invalid judge.receipt');
++    const cached=(await receiptFiles(reviewed)).includes(receipt) && await autoCandidate(reviewed,receipt);
++    if(!cached) throw Error('invalid judge.receipt');
+     const dir=join(root,'judged');await fs.mkdir(dir,{recursive:true});
+     const file=join(dir,receipt), valid=r=>validDecision(r,receipt);
++    if(!await prove(cached)) throw Error('invalid judge.receipt');
++    onAuthorized(cached);
+     if(await receiptState(file,valid)==='valid') return {receipt,alreadyJudged:true};
+     if(verdict==='stored' && !/^mem_[a-zA-Z0-9_-]+$/.test(memoryId)) throw Error('invalid judge.memoryId: record does not exist');
+     // 2026-11-25 克：engine.store.findRecord 只查本地 shard，shared 层记录必然查不到，
+@@ -118,15 +124,25 @@
+         if(!shared) throw Error('invalid judge.memoryId: record does not exist');
+     }
+     const decision={receipt,verdict,...(verdict==='stored'?{memoryId}:{})};
+-    await publishReceipt(file,decision,valid);
+-    return {...decision,alreadyJudged:false};
++    const status=await publishReceipt(file,{...decision,publication},valid,()=>prove(cached),()=>onPublished(file,cached));
++    if(status==='denied') throw Error('invalid judge.receipt');
++    return status==='valid' ? {receipt,alreadyJudged:true} : {...decision,alreadyJudged:false};
+ }
+ 
+ // Legacy scope=all/user scans all archives; project restricts messages to this project tree.
+-export async function dream(engine, options = {}, onlySession, window) {
++export async function dream(engine, options = {}, onlySession, window, blocked = () => false) {
++    async function allowed(session) {
++        if (!validCoordinate({session,seq:0}) || blocked(session)) return false;
++        try {
++            const owners = await rawOwners(session,true);
++            return !blocked(session) && owners.length < 2 && !owners.some(o => o.sensitive || o.problem ||
++                ((engine.config.sharedDir || scope === 'project') && o.project !== engine.project.id) ||
++                o.manifest?.header?.parentSession || o.manifest?.header?.delegationDepth > 0 || o.manifest?.header?.origin === 'subagent');
++        } catch { return false; }
++    }
+     if(engine.config?.readOnly) throw Error('read-only');
+-    if(options.aliasReview!==undefined)return engine.pendingAliases(options.aliasReview);
+-    if (options.hotReview!==undefined) return engine.reviewHot(options.hotReview);
++    if(options.aliasReview!==undefined)return redactFields(await engine.pendingAliases(options.aliasReview));
++    if (options.hotReview!==undefined) return redactFields(await engine.reviewHot(options.hotReview));
+     const { hours = 72, limit = 40, scope = 'all' } = options;
+     const threshold = engine.config.governance?.dreamThreshold ?? 0.4;
+     if (!Number.isFinite(hours) || hours <= 0 || !Number.isSafeInteger(limit) || limit < 1 || !['user','project','all'].includes(scope)) throw new Error('invalid hours, limit or scope');
+@@ -136,60 +152,132 @@
+     if (Object.hasOwn(options, 'includeAuto') && typeof options.includeAuto !== 'boolean')
+         throw new Error('invalid includeAuto: expected boolean');
+     const root = join(engine.store.home, 'dream');
+-    if (Object.hasOwn(options, 'judge')) return engine.store.exclusive(()=>judgeAuto(engine,root,options.judge));
+     const since = window?.start ?? Date.now() - hours * 3600000, mems = [];
+     for (const shard of await engine.store.listShards()) {
+-        if (scope === 'user' && shard.scope !== 'user') continue;
+-        if (scope === 'project' && shard.project !== engine.project.id) continue;
++        const outOfScope = (scope === 'user' && shard.scope !== 'user') || (scope === 'project' && shard.project !== engine.project.id);
++        if (outOfScope) continue;
+         for (const m of (await engine.store.readShard(shard)).records) {
+-            if (m.status !== 'active') continue;
++            if (m.sensitive || m.status !== 'active') continue;
+             const toks = tokenize([m.title, m.description, ...(m.aliases || []), m.content.slice(0,2000)].join(' '));
+             mems.push({ id: m.id, title: m.title, toks });
+         }
+     }
+-    const seen = new Map(), skipped = [];
+-    for (const [session, files] of await archives(onlySession, since)) {
+-        let archive;
+-        try { archive = await readArchive(files, session); }
+-        catch (err) { skipped.push({ session, error: err.message }); continue; }
+-        if (!archive.header || archive.header.origin === 'subagent') continue;
+-        if (engine.config.sharedDir && !engine.ownsWorkspace(archive.header.cwd)) continue;
+-        if (scope === 'project') {
+-            if (!archive.header.cwd) continue;
+-            const rel = relative(engine.project.root, archive.header.cwd);
+-            if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) continue;
+-        }
+-        for (const e of archive.events) {
+-            if (e.type !== 'user/message' || e.source !== 'user' || !(e.time >= since && e.time < (window?.end ?? Infinity))) continue;
+-            const body = e.text.replace(/\s+/g, ' ').trim();
+-            if (body.includes('这是来自会话') || body.includes('任务 ID：')) continue;
+-            for (const s of sentences(body)) {
+-                const c = candidate(s, mems, threshold) ?? (window && explicitAlias(s) ? {sentence:s,score:3,signals:['别名'],bestMemory:{id:null,title:null,overlap:0}} : null);
+-                if (!c) continue;
+-                const key = s.slice(0,24), prev = seen.get(key);
+-                if (!prev || c.score > prev.score || (c.score === prev.score && e.time < prev.time))
+-                    seen.set(key, { ...c, session, seq: e.seq, time: e.time });
++    // All consumers, including old pending receipts, prove against the same source.
++    const hash = s => createHash('sha256').update(s).digest('hex');
++    async function authorized(session, files, skipped) {
++        if ((onlySession && session !== onlySession) || !await allowed(session)) return null;
++        try {
++            files ??= (await archives(session)).get(session);
++            if (!files) return null;
++            const archive = await readArchive(files,session,false,undefined,true);
++            const h = archive.header;
++            if (h?.id !== session || h.sensitive || h.parentSession || h.delegationDepth > 0 || h.origin === 'subagent') return null;
++            if ((engine.config.sharedDir || scope === 'project') && h.projectId != null && h.projectId !== engine.project.id) return null;
++            if (engine.config.sharedDir && !engine.ownsWorkspace(h.cwd)) return null;
++            if (scope === 'project') {
++                if (!h.cwd) return null;
++                const rel = relative(engine.project.root,h.cwd);
++                if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) return null;
+             }
++            return await allowed(session) ? archive.events : null;
++        } catch { skipped?.push({session,error:'archive-unreadable'}); return null; }
++    }
++    function* rows(session,e,fresh,aliases) {
++        if(e.type !== 'user/message' || e.source !== 'user' || !Number.isFinite(e.time) ||
++            (fresh && !(e.time >= since && e.time < (window?.end ?? Infinity)))) return;
++        const body=redactRawText(e.text).replace(/\s+/g,' ').trim();
++        if(body.includes('这是来自会话') || body.includes('任务 ID：')) return;
++        for(const s of sentences(body)) {
++            const c=candidate(s,mems,fresh ? threshold : Infinity) ?? (aliases && explicitAlias(s) ? {sentence:s,score:3,signals:['别名'],bestMemory:{id:null,title:null,overlap:0}} : null);
++            if(c) yield {...c,session,seq:e.seq,time:e.time};
++        }
++    }
++    async function prove(ref,fresh=false) {
++        if(!validCoordinate(ref) || !Number.isFinite(ref.time)) return null;
++        const events=await authorized(ref.session);
++        const e=events?.find(e=>e.seq===ref.seq && e.time===ref.time);
++        if(!e) return null;
++        for(const {score,...row} of rows(ref.session,e,fresh,!fresh || !!window)) {
++            const matches=ref.sentenceHash!==undefined ? hash(row.sentence)===ref.sentenceHash
++                : typeof ref.sentence==='string' && row.sentence===redactRawText(ref.sentence);
++            const receiptOK=ref.receipt===undefined || [row.sentence,ref.sentence].some(s=>typeof s==='string' && hash(s.slice(0,24))+'.json'===ref.receipt);
++            if(matches && receiptOK && !blocked(ref.session)) return row;
++        }
++        return null;
++    }
++    if (Object.hasOwn(options,'judge')) {
++        const publication=randomUUID();
++        let written;
++        const remember=(file,ref)=>{written={file,ref};};
++        const revoke=()=>engine.store.exclusive(async()=>{
++            const {file}=written;
++            if(await receiptState(file,r=>r?.publication===publication)==='valid') await fs.unlink(file);
++        });
++        let result, justified, ref;
++        try {
++            result=await engine.store.exclusive(()=>judgeAuto(engine,root,options.judge,prove,publication,remember,r=>{ref=r;}));
++            justified=!!ref && !!await prove(ref);
++        } finally {
++            if(written && (!justified || blocked(written.ref.session))) { justified=false; await revoke(); }
+         }
++        if(!justified || blocked(ref.session)) throw Error('invalid judge.receipt');
++        return result;
+     }
+-    // An exclusive file per 24-character key also dedupes concurrent processes.
+-    // Auto deliveries are themselves journal entries (no mark-before-deliver gap).
+-    const dir = join(root, 'reviewed');
+-    await fs.mkdir(dir, { recursive: true });
+-    const candidates = [], recovered = [];
+-    for (const c of [...seen.values()].sort((a,b) => b.score-a.score || a.time-b.time)) {
+-        const hash = createHash('sha256').update(c.sentence.slice(0,24)).digest('hex');
+-        const { score, ...row } = c;
+-        const receipt = onlySession || window ? redactFields({ kind:'auto-dream', candidate:row }) : {kind:'presented'};
+-        const prior=await engine.store.exclusive(()=>publishReceipt(join(dir,hash+'.json'),receipt,validReviewed));
+-        if(prior==='valid') continue;
+-        if(prior==='corrupt') recovered.push('reviewed/'+hash+'.json');
+-        candidates.push(row);
+-        if (candidates.length >= limit) break;
++    const seen=new Map(), skipped=[];
++    for(const [session,files] of await archives(onlySession,since)) {
++        for(const e of await authorized(session,files,skipped) ?? []) for(const c of rows(session,e,true,!!window)) {
++            const key=c.sentence.slice(0,24), prev=seen.get(key);
++            if(!prev || c.score>prev.score || (c.score===prev.score && c.time<prev.time)) seen.set(key,c);
++        }
+     }
+-    const extra=options.includeAuto ? await engine.store.exclusive(()=>pendingAuto(root)) : {};
+-    const corrupt=[...new Set([...recovered,...(extra.corrupt??[])])];
+     const hotReview = await engine.reviewHot();
+     const pendingAliases = await engine.pendingAliases({hours});
+-    return {candidates, skipped, hotReview, pendingAliases, ...extra, ...(corrupt.length?{corrupt}:{})};
++    const dir=join(root,'reviewed');
++    await fs.mkdir(dir,{recursive:true});
++    const created=[], publication=randomUUID();
++    const out=await engine.store.exclusive(async()=>{
++        const recovered=[];
++        for(const c of [...seen.values()].sort((a,b)=>b.score-a.score || a.time-b.time)) {
++            const row=await prove(c,true);
++            if(!row) continue;
++            const name=hash(row.sentence.slice(0,24))+'.json';
++            const ref={session:row.session,seq:row.seq,time:row.time,sentenceHash:hash(row.sentence)};
++            // Persist no sentence, title or model-supplied fields. Recheck after lock acquisition.
++            const receipt=onlySession || window ? {kind:'auto-dream',candidate:ref,publication} : {kind:'presented',publication};
++            const prior=await publishReceipt(join(dir,name),receipt,validReviewed,()=>prove(ref,true));
++            if(prior==='valid' || prior==='denied') continue;
++            if(prior==='corrupt') recovered.push('reviewed/'+name);
++            created.push({ref,name});
++            if(created.length>=limit) break;
++        }
++        const extra=options.includeAuto ? await pendingAuto(root) : {};
++        const corrupt=[...new Set([...recovered,...(extra.corrupt??[])])];
++        return {skipped,hotReview,pendingAliases,...extra,...(corrupt.length?{corrupt}:{})};
++    });
++    const auto=[];
++    for(const ref of out.autoCandidates ?? []) {
++        const row=await prove(ref);
++        if(row) auto.push({...row,receipt:ref.receipt});
++    }
++    // Recheck after the home lock is released as the host can revoke during its I/O.
++    // Compare the publication id before undoing our own write; never delete a prior/replaced receipt.
++    const candidates=[], denied=new Set();
++    for(const {ref,name} of created) {
++        const row=await prove(ref,true);
++        if(row) candidates.push(row); else denied.add(name);
++    }
++    for (;;) {
++        for(const {ref,name} of created) if(blocked(ref.session)) denied.add(name);
++        const undo=created.filter(entry=>denied.has(entry.name) && !entry.undone);
++        if(!undo.length) break;
++        await engine.store.exclusive(async()=>{
++            for(const entry of undo) {
++                const file=join(dir,entry.name);
++                if(await receiptState(file,r=>r?.publication===publication)==='valid') await fs.unlink(file);
++                entry.undone=true;
++            }
++        });
++    }
++    if(out.autoCandidates) out.autoCandidates=auto.filter(r=>!denied.has(r.receipt) && !blocked(r.session));
++    return redactFields({...out,candidates:candidates.filter(r=>!denied.has(hash(r.sentence.slice(0,24))+'.json') && !blocked(r.session))});
+ }
+diff -ru baseline/plugin/dist/extraction-source.js work/plugin/dist/extraction-source.js
+--- baseline/plugin/dist/extraction-source.js	1985-10-26 16:15:00.000000000 +0800
++++ work/plugin/dist/extraction-source.js	2026-12-05 21:24:42.903262300 +0800
+@@ -4,6 +4,11 @@
+ import {readSession} from './raw-layer.js';
+ import {rawRoot} from './archive.js';
+ import {redactRawText} from './redaction.js';
++import {redactTextV1} from '@harnmem/core';
++
++// Old text is an in-process hash witness, not part of the transcript frame.
++const witnesses = new WeakMap();
++export const legacyWitness = frame => witnesses.get(frame);
+ import {digestFromEvent,TranscriptDigest} from './digest.js';
+ 
+ const deny=()=>Object.assign(Error('extraction source not authorized'),{code:'EXTRACT_DENIED'});
+@@ -18,16 +23,21 @@
+         if(p===path)return s;
+     }
+ }
+-function projected(events){
++function projected(events,legacy){
+     const all=[];
+-    for(const e of events){const item=digestFromEvent(e);if(item){item.text=redactRawText(item.text);if(item.name)item.name=redactRawText(item.name);all.push(item);}}
++    for(const e of events){
++        const item=digestFromEvent(e);if(!item)continue;
++        legacy.push({...item,text:redactTextV1(item.text)});
++        item.text=redactRawText(item.text);if(item.name)item.name=redactRawText(item.name);all.push(item);
++    }
+     return all;
+ }
+ function projectEvents(events,state,check){
+-    const all=projected(events), digest=new TranscriptDigest();digest.seed(all);
++    const legacy=[], all=projected(events,legacy), digest=new TranscriptDigest();digest.seed(all);
+     // Same authorized read, including coordinates evicted from the 200-row gate.
+     // Never re-open DSH on raw success, or use legacy journal text in a prompt.
+     state.extractionFrame={all,check};
++    witnesses.set(state.extractionFrame,legacy);
+     return digest.snapshot();
+ }
+ // Enumeration grants no text access. Validate the same manifest again in acl().
+diff -ru baseline/plugin/dist/panel-api.js work/plugin/dist/panel-api.js
+--- baseline/plugin/dist/panel-api.js	1985-10-26 16:15:00.000000000 +0800
++++ work/plugin/dist/panel-api.js	2026-12-05 21:26:00.754871000 +0800
+@@ -345,10 +345,11 @@
+                     const dir = join(core.resolveHome(settings.home), "shared");
+                     const reader = await openInspector(core, dir, dir);
+                     const memory = await reader.read({ id, history, shard: "shared" });
+-                    if (memory?.scope === "shared") return memory;
++                    if (memory?.scope === "shared") return memory.sensitive === true ? null : memory;
+                     throw new BadRequest("workspace cwd is required");
+                 }
+-                return (await inspector(url)).read({ id, history, shard });
++                const memory = await (await inspector(url)).read({ id, history, shard });
++                return memory?.sensitive === true ? null : memory;
+             }, log),
+         },
+         {
+diff -ru baseline/plugin/dist/query-evidence.js work/plugin/dist/query-evidence.js
+--- baseline/plugin/dist/query-evidence.js	1985-10-26 16:15:00.000000000 +0800
++++ work/plugin/dist/query-evidence.js	2026-12-05 21:29:52.213732700 +0800
+@@ -143,7 +143,7 @@
+             try { evidence = await read([ref]); } catch { continue; }
+             if (evidence?.complete !== true || !stillAllowed(ref.session)) continue;
+             const source = evidence.rows?.[0];
+-            if (!source?.text || !Object.hasOwn(displayRole, source.role)) continue;
++            if (!source?.text || source.redacted || !Object.hasOwn(displayRole, source.role)) continue;
+             attempts.set(key, true);
+             const chars = Array.from(source.text);
+             const blocks = view.verbatim ?? [];
+diff -ru baseline/plugin/dist/redaction.js work/plugin/dist/redaction.js
+--- baseline/plugin/dist/redaction.js	1985-10-26 16:15:00.000000000 +0800
++++ work/plugin/dist/redaction.js	2026-12-05 22:11:00.291332300 +0800
+@@ -1,30 +1,116 @@
+-/** Frozen core policy for ordinary text. Encoded argument handling is opt-in. */
+-import { redactText } from '@harnmem/core';
++/** Core policy for ordinary text. Encoded argument handling is opt-in. */
++import { redactText, credentialField, redactedEntries } from '@harnmem/core';
+ const MASK = '[已脱敏]';
+-const credentialField = /(?:^|[_-])(?:api[_-]?key|secret|password|passwd|token|credential)$/i;
+-const camelCredential = /(?:ApiKey|Secret|Password|Passwd|Token|Credential)$/;
+ export function redactRawText(text) {
+   if (typeof text !== 'string') throw new TypeError('redactRawText expects string');
+   return redactText(text);
+ }
+ function credentialValue(key, value) {
+-  if (typeof value !== 'string') return value;
+-  if (value !== MASK && (credentialField.test(key) || camelCredential.test(key)) && redactText('token='+value) !== 'token='+value) return MASK;
++  if (credentialField(key,value)) return MASK;
+   return redactRawText(value);
+ }
++// JSON source scanner. It records byte spans so only changed tokens are
++// rewritten: whitespace, punctuation, number spellings and untouched escapes
++// survive a redaction byte-for-byte. JSON.parse() has already accepted the text.
++function parseJsonSource(text) {
++  let i = 0;
++  const space = () => { while (i < text.length && (text[i]===' '||text[i]==='\t'||text[i]==='\n'||text[i]==='\r')) i += 1; };
++  const string = () => {
++    const start = i;
++    i += 1;
++    while (i < text.length) {
++      if (text[i] === '\\') { i += 2; continue; }
++      if (text[i] === '"') { i += 1; return {kind:'string', start, end:i, raw:text.slice(start,i)}; }
++      i += 1;
++    }
++    throw Error('unterminated JSON string');
++  };
++  const value = () => {
++    space();
++    const start = i;
++    if (text[i] === '{') {
++      i += 1;
++      const entries = [];
++      space();
++      if (text[i] === '}') { i += 1; return {kind:'object', start, end:i, entries}; }
++      for (;;) {
++        space();
++        const key = string();
++        space();
++        if (text[i] !== ':') throw Error('expected colon');
++        i += 1;
++        const item = value();
++        entries.push({key, value:item});
++        space();
++        if (text[i] === ',') { i += 1; continue; }
++        if (text[i] === '}') { i += 1; break; }
++        throw Error('expected object end');
++      }
++      return {kind:'object', start, end:i, entries};
++    }
++    if (text[i] === '[') {
++      i += 1;
++      const items = [];
++      space();
++      if (text[i] === ']') { i += 1; return {kind:'array', start, end:i, items}; }
++      for (;;) {
++        items.push(value());
++        space();
++        if (text[i] === ',') { i += 1; continue; }
++        if (text[i] === ']') { i += 1; break; }
++        throw Error('expected array end');
++      }
++      return {kind:'array', start, end:i, items};
++    }
++    if (text[i] === '"') return string();
++    while (i < text.length && !/[ \t\r\n,\]}]/.test(text[i])) i += 1;
++    return {kind:'literal', start, end:i, raw:text.slice(start,i)};
++  };
++  const root = value();
++  space();
++  if (i !== text.length) throw Error('trailing JSON input');
++  return root;
++}
++function probe(node) {
++  if (node.kind === 'string' || node.kind === 'literal') return JSON.parse(node.raw);
++  return node.kind === 'array' ? [] : {};
++}
++function replaceString(node, edits) {
++  const text = JSON.parse(node.raw), safe = redactText(text);
++  if (safe !== text) edits.push([node.start, node.end, JSON.stringify(safe)]);
++}
++function rewriteValue(node, key, edits) {
++  // A credential parent key owns the whole value: array, object, number or text.
++  if (key !== undefined && credentialField(key, probe(node))) {
++    edits.push([node.start, node.end, JSON.stringify(MASK)]);
++    return;
++  }
++  if (node.kind === 'string') replaceString(node, edits);
++  else if (node.kind === 'object' || node.kind === 'array') rewriteNode(node, edits);
++}
++function rewriteNode(node, edits) {
++  if (node.kind === 'array') { for (const item of node.items) rewriteValue(item, undefined, edits); return; }
++  const keys = node.entries.map(entry => JSON.parse(entry.key.raw));
++  const names = redactedEntries(keys);
++  node.entries.forEach((entry, index) => {
++    const [original, key] = names[index];
++    if (key !== original) edits.push([entry.key.start, entry.key.end, JSON.stringify(key)]);
++    rewriteValue(entry.value, original, edits);
++  });
++}
+ // Only actual tool-argument slots may contain an encoded JSON argument object.
+-// Verify JSON syntax once; replace only changed string tokens, preserving the
+-// surrounding source layout, punctuation, number spellings and untouched escapes.
+ export function redactRawArguments(value) {
+   if (typeof value !== 'string') return walk(value,'structured');
+   if (!/^\s*[\[{]/.test(value)) return redactRawText(value);
+-  try { JSON.parse(value); } catch { return redactRawText(value); }
+-  const stringToken = /("(?:\\[\s\S]|[^"\\])*")(?:([\s]*:[\s]*)("(?:\\[\s\S]|[^"\\])*"))?/g;
+-  function replace(token, safe) { return JSON.parse(token) === safe ? token : JSON.stringify(safe); }
+-  return value.replace(stringToken, (_,token,colon,argument) => {
+-    const k=JSON.parse(token), key=replace(token,redactRawText(k));
+-    return argument===undefined ? key : key + colon + replace(argument,credentialValue(k,JSON.parse(argument)));
+-  });
++  let root;
++  try { JSON.parse(value); root = parseJsonSource(value); } catch { return redactRawText(value); }
++  const edits = [];
++  rewriteNode(root, edits);
++  if (!edits.length) return value;
++  edits.sort((a,b)=>a[0]-b[0]);
++  let out = '', at = 0;
++  for (const [start, end, text] of edits) { out += value.slice(at, start) + text; at = end; }
++  return out + value.slice(at);
+ }
+ const args = new Set(['arguments','args','input']);
+ function walk(value,mode) {
+@@ -32,18 +118,19 @@
+   if (Array.isArray(value)) return value.map(v=>walk(v,mode));
+   if (value === null || typeof value !== 'object') return value;
+   const out=Object.create(null);
+-  for(const [k,v] of Object.entries(value)) {
+-    const key=redactRawText(k);
+-    if(Object.hasOwn(out,key)) throw Object.assign(Error('raw-layer: distinct keys collide after redaction'), {code:'RAW_REDACTION_KEY_COLLISION'});
+-    if (mode==='assistantEvent' && k==='data') out[key]=walk(v,'assistantData');
++  for(const [k,key] of redactedEntries(Object.keys(value))) {
++    const v=value[k];
++    // Whole-value inheritance: an explicit credential key masks arrays,
++    // objects and numbers too; ordinary sibling keys are unaffected.
++    if (credentialField(k,v)) out[key]=MASK;
++    else if (mode==='assistantEvent' && k==='data') out[key]=walk(v,'assistantData');
+     else if (mode==='assistantData' && k==='message') out[key]=walk(v,'assistantMessage');
+     else if (mode==='assistantMessage' && k==='content' && Array.isArray(v)) out[key]=v.map(part=>walk(part,part?.type==='tool-call'?'advertisedCall':'structured'));
+     else if (mode==='advertisedCall' && k==='arguments') out[key]=redactRawArguments(v);
+     else if (mode==='event' && k==='data') out[key]=walk(v,'toolData');
+     else if (mode==='toolData' && k==='tool') out[key]=walk(v,'toolData');
+     else if (mode==='toolData' && args.has(k)) out[key]=redactRawArguments(v);
+-    else if (mode==='toolData' && (k==='content' || k==='result')) out[key]=walk(v,'literal');
+-    else out[key]=typeof v==='string' && mode!=='literal' ? credentialValue(k,v) : walk(v,mode==='literal'?'literal':'structured');
++    else out[key]=typeof v==='string' ? credentialValue(k,v) : walk(v,'structured');
+   }
+   return {...out};
+ }
+diff -ru baseline/plugin/dist/tools.js work/plugin/dist/tools.js
+--- baseline/plugin/dist/tools.js	1985-10-26 16:15:00.000000000 +0800
++++ work/plugin/dist/tools.js	2026-12-05 22:11:14.095841100 +0800
+@@ -16,6 +16,7 @@
+ import {renderRawStatus} from './raw-status.js';
+ import { validateRefs, auditMemory, evidenceReport, noteSourceReader } from "./archive.js";
+ import { dream } from "./dream.js";
++import { redactRawText } from "./redaction.js";
+ import { errorMessage } from "./snapshot.js";
+ import { selectFold, personalFact, cutSafe } from "./search-fold.js";
+ const ANCHOR_REASONS = ['seed', 'preference', 'external', 'general'];
+@@ -367,7 +368,7 @@
+                 try{return JSON.stringify(await engine.retire(args));}catch(err){return t('retire')+' failed: '+errorMessage(err);}}
+         }),
+         define({ name: t('dream'), output: stringOutput,
+-            description: 'List fresh memory candidates. hours/limit/scope apply to the fresh scan. includeAuto adds all unjudged auto-dream receipts in this home. Alternatively judge one receipt as stored or dropped. Hot and alias reviews preview by default. To commit one reviewed change, provide its id, action or alias and apply:true.',
++            description: 'List fresh memory candidates. hours/limit/scope apply to the fresh scan. includeAuto recovers unjudged auto-dream receipts verified against authorized events. Alternatively judge one receipt as stored or dropped. Hot and alias reviews preview by default. To commit one reviewed change, provide its id, action or alias and apply:true.',
+             parameters: {
+                 hours: {type:'number'}, limit: {type:'integer'}, scope: {type:'string', enum:['user','project','all']},
+                 aliasReview:{type:'object',additionalProperties:false,properties:{id:{type:'string'},alias:{type:'string'},apply:{type:'boolean'}}},
+@@ -379,8 +380,8 @@
+                 const {engine, state} = await engineFor(deps, exec);
+                 if (!engine) return unavailable(t('dream'));
+                 if (state?.readOnly || engine.config?.readOnly) return 'read-only: reviewed state requires a root agent';
+-                try { return JSON.stringify(await dream(engine, args)); }
+-                catch (err) { return t('dream') + ' failed: ' + errorMessage(err); }
++                try { return JSON.stringify(await dream(engine, args, undefined, undefined, session => deps.rawLayer?.blocked?.(session) === true || (session === state?.sessionId && state?.sensitive === true))); }
++                catch (err) { return t('dream') + ' failed: ' + redactRawText(errorMessage(err)); }
+             },
+         }),
+         define({ name: t('audit'), output: stringOutput,
+@@ -500,12 +501,11 @@
+         define({
+             name: t("search"),
+             output: stringOutput,
+-            description: "Search persistent HarnMem memory (user + current project). Sensitive note hits hide descriptions and bodies by default. Exact details may be returned as separate, cited verbatim blocks. For current project searches, independently ranks permitted non-sensitive utterances as rawEvidence. Use rawCoordinates with raw_page to verify or continue a passage.",
++            description: "Search persistent HarnMem memory (user + current project). Sensitive note hits never disclose note text. Exact details may be returned as separate, cited verbatim blocks. For current project searches, independently ranks permitted non-sensitive utterances as rawEvidence. Use rawCoordinates with raw_page to verify or continue a passage.",
+             parameters: {
+                 query: { type: "string", required: true, description: "natural-language query; Chinese is matched by bigram" },
+                 limit: { type: "number" },
+                 scope: { type: "string", enum: ["user", "project", "all"] },
+-                includeSensitive: { type: "boolean", description: "Include sensitive descriptions and body excerpts (default false)" },
+                 include_archived: { type: "boolean" },
+                 as_of: { type: "string" },
+                 entity: { type: "string" },
+@@ -524,7 +524,6 @@
+                     query,
+                     limit: Math.max(requestedLimit, deps.searchFold !== false && personalFact(query) ? 6 : 0),
+                     ...(scopeValue === "user" || scopeValue === "project" || scopeValue === "all" ? { scope: scopeValue } : { scope: "all" }),
+-                    ...(args["includeSensitive"] === true ? {includeSensitive: true} : {}),
+                     ...(asBoolean(args["include_archived"]) ? { includeArchived: true } : {}),
+                     ...(asString(args["as_of"]) ? { asOf: asString(args["as_of"]) } : {}),
+                     ...(asString(args["entity"]) ? { entity: asString(args["entity"]) } : {}),
+@@ -652,6 +651,7 @@
+                     });
+                     if (!result)
+                         return boundedRead(`no memory ${id}`);
++                    if (result.record.sensitive === true) return JSON.stringify({id:result.record.id,sensitive:true});
+                     observeRead(state,id);
+                     const rendered = renderRecord(result.record, result.backlinks, result.history?.length ?? 0, Boolean(asOf), t("read"));
+                     let report = null;

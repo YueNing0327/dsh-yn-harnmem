@@ -61,7 +61,7 @@ export function resetHotAudit() {
  * holds the thunk). Read-only engines never write; a repeated (kind, dedupeKey)
  * is collapsed, so a rebuild that returns a byte-identical block stays silent.
  */
-export function emitHotAudit(kind, fields, engineRef, dedupeKey) {
+export function emitHotAudit(kind, fields, engineRef, dedupeKey, log, onFailure) {
     try {
         if (!HOT_AUDIT_KINDS.includes(kind)) return false;
         const engine = typeof engineRef === 'function' ? engineRef() : engineRef;
@@ -72,13 +72,22 @@ export function emitHotAudit(kind, fields, engineRef, dedupeKey) {
         let seen = lastSignature.get(engine);
         if (!seen) { seen = new Map(); lastSignature.set(engine, seen); }
         if (seen.get(kind) === signature) return false;
-        seen.set(kind, signature);
         if (pending >= MAX_PENDING) return false;
+        seen.set(kind, signature);
         const row = { ts, kind, ...fields };
         pending++;
         queue = queue
             .then(() => engine.store.audit(row))
-            .catch(() => { /* audit is best effort, exactly like core's auditInjection */ })
+            .catch(error => {
+                if (seen.get(kind) === signature) seen.delete(kind);
+                onFailure?.();
+                const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{1,31}$/.test(error.code) ? error.code : 'UNKNOWN';
+                const detail = { kind, code };
+                try {
+                    if (typeof log?.error === 'function') log.error('hotAudit.appendFailed', detail);
+                    else console.error('[dsh-harnmem] hotAudit.appendFailed', detail);
+                } catch { console.error('[dsh-harnmem] hotAudit.appendFailed', detail); }
+            })
             .finally(() => { pending--; });
         return true;
     }
@@ -198,14 +207,19 @@ function sessionIdOf(payload) {
 export function installHotAudit(ctx, sessions, log) {
     if (!ctx || typeof ctx.on !== 'function' || !sessions || typeof sessions.get !== 'function')
         return () => {};
-    const written = new WeakMap();
+    const retryDigest = new WeakMap();
     /** Per-session tally of tool results that arrived already truncated. */
     const truncations = new Map();
     const warn = (message, detail) => { try { log?.warn?.(message, detail); } catch { /* logger is optional */ } };
     const flush = (sessionId, reason) => {
         try {
             const state = sessionId ? sessions.get(sessionId) : undefined;
-            if (!state?.digest) return;
+            const digest = state?.digest;
+            if (!digest) return;
+            const enqueue = row => emitHotAudit('digest_bound', row, () => state.engine ?? null,
+                JSON.stringify(row), log, () => retryDigest.set(digest, row));
+            const retry = retryDigest.get(digest);
+            if (retry && enqueue(retry)) retryDigest.delete(digest);
             // Per-turn delta when the digest supports it, so a later turn that
             // truncates nothing is not masked by an earlier turn's counters.
             const delta = typeof state.digest.takeCounts === 'function' ? state.digest.takeCounts() : null;
@@ -214,11 +228,7 @@ export function installHotAudit(ctx, sessions, log) {
                     ? { ...delta, entries: state.digest.size, userMessages: state.digest.userMessages(), reason }
                     : null)
                 : digestBoundRow(state.digest, { reason });
-            if (!row) return;
-            const signature = JSON.stringify(row);
-            if (written.get(state.digest) === signature) return;
-            written.set(state.digest, signature);
-            emitHotAudit('digest_bound', row, () => state.engine ?? null, signature);
+            if (row) enqueue(row);
         }
         catch (err) {
             warn('hotAudit.flushFailed', { error: err instanceof Error ? err.message : String(err) });
@@ -261,7 +271,7 @@ export function installHotAudit(ctx, sessions, log) {
                 flags: tally.flags,
                 markers: [...tally.markers].sort().join('+') || 'none',
                 chars: tally.chars,
-            }, () => state?.engine ?? null, key + '|' + tally.count + '|' + tally.flags + '|' + tally.chars);
+            }, () => state?.engine ?? null, key + '|' + tally.count + '|' + tally.flags + '|' + tally.chars, log);
         }
         catch (err) {
             warn('hotAudit.truncationFailed', { error: err instanceof Error ? err.message : String(err) });

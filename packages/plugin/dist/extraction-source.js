@@ -1,9 +1,14 @@
 /** Scoped capability for one engine and its attached DSH session. No directory search. */
-import {lstat,readFile} from 'node:fs/promises';
+import {lstat,readFile,readdir} from 'node:fs/promises';
 import {join,resolve,dirname,parse,sep} from 'node:path';
 import {readSession} from './raw-layer.js';
 import {rawRoot} from './archive.js';
 import {redactRawText} from './redaction.js';
+import {redactTextV1} from '@harnmem/core';
+
+// Old text is an in-process hash witness, not part of the transcript frame.
+const witnesses = new WeakMap();
+export const legacyWitness = frame => witnesses.get(frame);
 import {digestFromEvent,TranscriptDigest} from './digest.js';
 
 const deny=()=>Object.assign(Error('extraction source not authorized'),{code:'EXTRACT_DENIED'});
@@ -18,17 +23,42 @@ async function plain(path,file=false){
         if(p===path)return s;
     }
 }
-function projected(events){
+function projected(events,legacy){
     const all=[];
-    for(const e of events){const item=digestFromEvent(e);if(item){item.text=redactRawText(item.text);if(item.name)item.name=redactRawText(item.name);all.push(item);}}
+    for(const e of events){
+        const item=digestFromEvent(e);if(!item)continue;
+        legacy.push({...item,text:redactTextV1(item.text)});
+        item.text=redactRawText(item.text);if(item.name)item.name=redactRawText(item.name);all.push(item);
+    }
     return all;
 }
 function projectEvents(events,state,check){
-    const all=projected(events), digest=new TranscriptDigest();digest.seed(all);
+    const legacy=[], all=projected(events,legacy), digest=new TranscriptDigest();digest.seed(all);
     // Same authorized read, including coordinates evicted from the 200-row gate.
     // Never re-open DSH on raw success, or use legacy journal text in a prompt.
     state.extractionFrame={all,check};
+    witnesses.set(state.extractionFrame,legacy);
     return digest.snapshot();
+}
+// Enumeration grants no text access. Validate the same manifest again in acl().
+export async function* archivedSessions(){
+    const root=resolve(rawRoot());
+    if(!await plain(root))return;
+    for(const p of await readdir(root,{withFileTypes:true})){
+        if(!p.isDirectory() || !valid(p.name) || ['shared','blobs'].includes(p.name))continue;
+        for(const s of await readdir(join(root,p.name),{withFileTypes:true})){
+            if(s.isDirectory() && valid(s.name))yield {project:p.name,id:s.name};
+        }
+    }
+}
+export async function archiveHeader(project,id){
+    if(!valid(project)||!valid(id))throw deny();
+    const path=join(resolve(rawRoot()),project,id,'manifest.json');
+    if(!await plain(path,true))throw Object.assign(Error('archive manifest missing'),{code:'ENOENT'});
+    const m=JSON.parse(await readFile(path,'utf8'));
+    if(m.project!==project||m.sessionId!==id||m.header?.id!==id||typeof m.sensitive!=='boolean'||!m.header.cwd)throw deny();
+    if(m.sensitive||m.header.sensitive||m.header.parentSession||m.header.origin==='subagent'||m.header.delegationDepth>0)return null;
+    return m;
 }
 export function extractionSource(state){
     const session=state.agent?.session, sessionId=state.sessionId, project=state.engine?.project?.id;
@@ -52,7 +82,19 @@ export function extractionSource(state){
         return m;
     }
     const readOwn=()=>typeof session.ownEvents==='function'?session.ownEvents():null;
-    async function check(){const now=await acl();if(JSON.stringify(now)!==JSON.stringify(authority))throw deny();authorize();}
+    let prefix;
+    async function check(){
+        const now=await acl();
+        if(JSON.stringify(now)!==JSON.stringify(authority)){
+            // A changed manifest is admissible only after proving a strict append
+            // to this exact authorized event sequence, with the same header/ACL.
+            if(!prefix || !now || !authority || now.schema!==authority.schema || JSON.stringify(now.header)!==JSON.stringify(authority.header) || now.lastSeq<=authority.lastSeq || now.sourceEvents<=authority.sourceEvents)throw deny();
+            const snap=await readSession({root,project,sessionId,read,readOnly:true});
+            const old=snap.events.filter(e=>e.seq<=authority.lastSeq);
+            if(JSON.stringify(snap.manifest)!==JSON.stringify(now) || JSON.stringify(old)!==prefix || JSON.stringify(await acl())!==JSON.stringify(now))throw deny();
+        }
+        authorize();
+    }
     return {sessionId,async readRaw(){
         authority=await acl();if(!authority)return null;
         const m=authority, file=join(root,project,sessionId,'events.jsonl.zst');
@@ -66,6 +108,8 @@ export function extractionSource(state){
             if(!Number.isSafeInteger(m.lastSeq) || !Number.isSafeInteger(omitted) || omitted<0 || m.storedEvents!==a.events.length || m.sourceEvents!==a.events.length+omitted || m.sourceEvents!==m.lastSeq+1)return null;
             // The official Session.seq is the next log offset, not the last seq.
             // Read only that scalar on raw success, never materialize DSH rows.
+            if(JSON.stringify(a.manifest)!==JSON.stringify(m) && !a.legacy)throw deny();
+            prefix=JSON.stringify(a.events);
             const messages=projectEvents(a.events,state,check);await check();
             const tip=session.seq;
             // prepare() can append exactly one non-message end-of-seed marker.
@@ -74,6 +118,8 @@ export function extractionSource(state){
             state.transcriptSource='raw';return messages;
         }catch(e){if(e.code==='EXTRACT_DENIED' || e.code==='EACCES' || e.code==='EPERM' || /^RAW_(MIGRATING|RECOVERY)/.test(e.code??''))throw deny();return null;}
     },async readDsh(){
+        if(state.archiveOnly)throw Object.assign(Error('archived event data unavailable'),{code:'RAW_UNAVAILABLE'});
+        prefix=null;
         await check();const rows=readOwn();
         // This is the attached host's own persisted v4 log, never a global id lookup.
         if(!Array.isArray(rows) || !rows.length || rows.length!==session.seq || !rows.every((e,i)=>e?.seq===i) || rows.at(-1).seq<Math.max(state.transcriptLastSeq??-1,Number.isSafeInteger(authority?.lastSeq)?authority.lastSeq:-1))return [];

@@ -130,14 +130,48 @@ export function estimateTokens(text) {
 export async function ensureDir(dir) {
     await fs.mkdir(dir, { recursive: true });
 }
+const retryableFileErrors = new Set(["EPERM", "EBUSY", "EACCES"]);
+const maxFileRetries = 6;
+
+export async function retryFileOperation(file, syscall, operation) {
+    for (let retries = 0; ; retries++) {
+        try {
+            return await operation();
+        } catch (error) {
+            if (!retryableFileErrors.has(error.code)) throw error;
+            if (retries === maxFileRetries) {
+                const { code, errno } = error;
+                throw Object.assign(new Error(
+                    `file ${syscall} for ${JSON.stringify(file)} failed after ${retries} retries (${code}, errno=${errno})`,
+                    { cause: error },
+                ), { code, errno, retries, path: file, syscall });
+            }
+            // Jitter each 10, 20, 40, 80, 160, 320 ms backoff down by up to 20%.
+            await sleep(Math.round(10 * 2 ** retries * (0.8 + Math.random() * 0.2)));
+        }
+    }
+}
+
 export async function atomicWriteFile(file, data) {
     await ensureDir(dirname(file));
     await (await import("./generation.js")).recordIntent(file, data);
-    const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`;
+    await atomicReplaceFile(file, data);
+}
+
+export async function atomicReplaceFile(file, data, flush = false) {
+    const tmp = `${file}.${process.pid}.${Date.now().toString(36)}${randomBytes(8).toString("hex")}.tmp`;
+    let writingTemp = true;
     try {
-        await fs.writeFile(tmp, data, "utf8");
-        await fs.rename(tmp, file);
-    } finally { await fs.rm(tmp, {force:true}); }
+        await fs.writeFile(tmp, data, { encoding: "utf8", flag: "wx", flush });
+        writingTemp = false;
+        await retryFileOperation(file, "rename", () => fs.rename(tmp, file));
+    } catch (error) {
+        if (!writingTemp || error.code !== "EEXIST") {
+            try { await fs.rm(tmp, { force: true }); }
+            catch (cleanupError) { error.cleanupError = cleanupError; }
+        }
+        throw error;
+    }
 }
 export async function readJson(file, fallback) {
     try {

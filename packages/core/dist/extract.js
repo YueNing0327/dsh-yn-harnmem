@@ -7,10 +7,11 @@
  * See `assets.ts` for the file contract and `prompts/README.md` for the format.
  */
 import { parseModelObject } from './model-json.js';
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { aliasesOf, evidenceRefs } from "./metadata.js";
-import { fillPrompt, loadPromptAsset, deployDefaultAssets } from "./assets.js";
+import { fillPrompt, loadPromptAsset, readAssetRaw, parsePromptAsset, deployDefaultAssets } from "./assets.js";
 import { readTextIfExists, resolveHome } from "./util.js";
 
 /** Extraction output budget bounds (tokens). */
@@ -23,18 +24,20 @@ export const DEFAULT_EXTRACT_TIMEOUT_MS = 120000;
 export function extractMaxTokens(_digestChars, cap = 4096, slots = 6) {
     return Math.min(cap, 256 + 640 * Math.min(6, Math.max(1, slots)));
 }
-export const DEFAULT_EXTRACT_PROMPT = `You extract durable memory from a coding-assistant session transcript.
+export const DEFAULT_EXTRACT_PROMPT = `You extract durable memory from a session transcript. Sessions come from two kinds of work: software-engineering sessions with a coding assistant, and personal-assistant sessions about everyday life (trips, purchases, health, work, hobbies, people). Extract durable knowledge of both kinds.
 Return JSON only: {"memories": [ {"title": string, "description": string (one sentence, <=160 chars), "content": string (markdown, 3-12 lines), "type": "user"|"feedback"|"project"|"reference", "scope": "user"|"project", "category": string, "tags": string[], "entities": string[], "importance": number (0-10), "confidence": number (0-1), "links": string[] (existing memory ids only), "supersedes": string[], "evidence": string[] (role@turn-N), "evidenceRefs": [{"session": string, "seq": number}], "aliases": string[]} ]}
 
 Rules:
-1. Only durable, reusable knowledge: user identity/preferences/workflow constraints (type user), corrections and lessons that change future behavior (type feedback; always include **Why:** and **How to apply:** lines in content), project architecture/decisions/conventions/facts (type project), external pointers/URLs/docs (type reference).
-2. Do NOT store: transient task state, code that is in the repo, facts already covered by AGENTS.md/project docs, secrets, or anything the user did not state or confirm.
-3. Same language as the user's conversation (Chinese stays Chinese).
-4. Every entry needs an Observation Date from the transcript; put it as the first line of content: "Observed: YYYY-MM-DD".
-5. Avoid duplicating existing memories (see list). If related, link by id instead of restating.
-6. Exhaustive extraction: cover every distinct durable fact in the digest; do not stop after the first topic. Max 6 entries.
-7. If nothing is durable, return {"memories": []}.
-8. Never invent ids, versions, numbers or dates.`;
+1. Engineering knowledge: user identity/preferences/workflow constraints (type "user"); corrections and lessons that change future behavior (type "feedback"; always include **Why:** and **How to apply:** lines in content); project architecture/decisions/conventions/facts (type "project"); external pointers/URLs/docs (type "reference").
+2. Personal facts: facts the user states about themselves — places they visited or plan to visit, purchases and counts, people and pets they mention, dates, health and routine details, preferences and habits — are durable personal facts; store them as type "user", even when they are one-off or conversational.
+3. Assistant-provided concrete facts the user may ask about later (how many subjects a study had, how much something costs, what a place or product is called) are type "reference".
+4. Do NOT store: transient task state, code that is in the repo, facts already covered by AGENTS.md/project docs, or secrets. Store only what the transcript supports; never invent.
+5. Same language as the user's conversation (Chinese stays Chinese).
+6. Every entry needs an Observation Date from the transcript; put it as the first line of content: "Observed: YYYY-MM-DD".
+7. Avoid duplicating existing memories (see list). If related, link by id instead of restating.
+8. Exhaustive extraction: cover every distinct durable fact in the digest; do not stop after the first topic. Max 6 entries.
+9. If nothing is durable, return {"memories": []}.
+10. Never invent ids, versions, numbers or dates.`;
 export const DEFAULT_CONSOLIDATE_PROMPT = `You consolidate a personal memory store into a topical digest.
 Return JSON only: {"digest": {"title": string, "content": string (markdown, <=40 lines), "sources": string[] (memory ids)}}
 Merge overlapping facts, resolve contradictions in favor of the newest observation, drop stale details, keep concrete numbers and dates. Do not invent facts.`;
@@ -43,17 +46,79 @@ Merge overlapping facts, resolve contradictions in favor of the newest observati
  * second, inline constant last. Returns the parsed asset so callers can use the
  * stable system text and fill the user template with data.
  */
+// The installed v1 default was copied to <home> by older releases. Treat
+// only that exact default as a legacy default, not as a custom override.
+const legacyExtractAsset = "95c52ba32d3fd40069cba46bf618cd6c3ea6202681d72431dc7c38997a64c22b";
 export function resolvePrompt(home, name, fallbackSystem) {
-    const asset = loadPromptAsset(home, name);
+    const raw = name === "extract" ? readAssetRaw(home, "prompts/extract.md") : null;
+    const asset = name !== "extract" ? loadPromptAsset(home, name) :
+        raw && createHash("sha256").update(raw.text, "utf8").digest("hex") !== legacyExtractAsset
+            ? parsePromptAsset(name, raw.text, raw.source) : null;
     if (asset && asset.system.trim())
         return asset;
     return { name, version: 0, system: fallbackSystem, user: null, source: "(built-in)" };
 }
+export const EXTRACT_WINDOW = "head-tail-12000/1200";
+export const LEGACY_EXTRACT_WINDOW = "tail-6000/1200";
+const DIGEST_CHARS = 12000, LINE_CHARS = 1200;
+const tailBudgetOf = maxChars => Math.floor(maxChars * 0.6);
 /** Build the bounded transcript digest sent to the extraction model. */
-export function buildDigest(messages, maxChars = 6000) {
-    return digestBatch(messages, maxChars).text;
+export function buildDigest(messages, maxChars, window = EXTRACT_WINDOW) {
+    return extractionDigest(messages, undefined, window, maxChars).text;
+}
+function extractionDigest(messages, session, window = EXTRACT_WINDOW, maxChars) {
+    if (window === LEGACY_EXTRACT_WINDOW) return digestBatchLegacy(messages, maxChars ?? 6000, session);
+    if (window !== EXTRACT_WINDOW) throw Error("unknown extraction window");
+    return digestBatch(messages, maxChars ?? DIGEST_CHARS, session);
+}
+function digestLine(message, text) {
+    const marked = Number.isSafeInteger(message.seq) && message.seq >= 0;
+    return `${marked ? `[turn ${message.seq}] ` : ""}${message.role}: ${text.slice(0, LINE_CHARS)}`;
 }
 function digestBatch(messages, maxChars, session) {
+    // Head+tail packing: reserve 40% of the budget for the oldest turns and 60%
+    // for the newest ones, so early-session facts are not evicted by long tails.
+    const entries = [];
+    for (let i = 0; i < messages.length; i++) {
+        const message = messages[i];
+        const prefix = message.role;
+        const text = (message.text ?? "").replace(/\s+/g, " ").trim();
+        if (!text)
+            continue;
+        const [ref] = evidenceRefs([{ session, seq: message.seq }]);
+        const line = digestLine(message, text);
+        entries.push({ line, ref, role: prefix, verified: message.evidenceVerified !== false });
+    }
+    const tailBudget = tailBudgetOf(maxChars);
+    const headBudget = maxChars - tailBudget;
+    const picked = new Set();
+    let tailUsed = 0;
+    for (let i = entries.length - 1; i >= 0; i--) {
+        const e = entries[i];
+        if (tailUsed + e.line.length > tailBudget)
+            break;
+        picked.add(i); tailUsed += e.line.length + 1;
+    }
+    let headUsed = 0;
+    for (let i = 0; i < entries.length; i++) {
+        if (picked.has(i))
+            continue;
+        const e = entries[i];
+        if (headUsed + e.line.length > headBudget)
+            break;
+        picked.add(i); headUsed += e.line.length + 1;
+    }
+    const chosen = [...picked].sort((a, b) => a - b);
+    const refs = [];
+    for (const i of chosen) {
+        const e = entries[i];
+        if (e.ref)
+            refs.push({ ...e.ref, role: e.role, verified: e.verified });
+    }
+    const text = chosen.map((i) => entries[i].line).join("\n");
+    return { text, refs, lineCount: chosen.length };
+}
+function digestBatchLegacy(messages, maxChars, session) {
     const refs = [];
     const lines = [];
     let used = 0;
@@ -74,6 +139,24 @@ function digestBatch(messages, maxChars, session) {
         used += line.length + 1;
     }
     return { text: lines.join("\n"), refs, lineCount: lines.length };
+}
+/** Longest fitting prefix before the first rejected row. No uncovered middle. */
+export function extractionDigestPrefix(messages) {
+    const lengths = [];
+    const tailBudget = tailBudgetOf(DIGEST_CHARS);
+    const headBudget = DIGEST_CHARS - tailBudget;
+    let total = 0, tail = 0, split = 0;
+    for (const m of messages) {
+        const text = m.text.replace(/\s+/g, " ").trim();
+        const length = text ? digestLine(m, text).length + 1 : 0;
+        lengths.push(length);
+        total += length;
+        tail += length;
+        // A packed side pays for its inter-line separators, not a trailing LF.
+        while (tail > tailBudget + 1) tail -= lengths[split++];
+        if (total > DIGEST_CHARS + 1 || total - tail > headBudget + 1) return messages.slice(0, lengths.length - 1);
+    }
+    return messages.slice();
 }
 /** Existing-memory list for dedupe context: `[id] (type) title — description`. */
 export function buildExistingList(existing, max = 8) {
@@ -147,9 +230,11 @@ function completeMemoryPrefix(text) {
     return memories;
 }
 
-function parseExtraction(text, allowed, maxRecords = Infinity, finish) {
+function parseExtraction(text, allowed, maxRecords = Infinity, finish, validation = {}) {
     const records = [];
-    const summary = { responseStatus: 'invalid-json', locatorsRejected: 0, recordsWithoutLocator: 0 };
+    const summary = { responseStatus: 'invalid-json', locatorsRejected: 0, recordsWithoutLocator: 0,
+        inputCount: 0, passedCount: 0, rejectionReasons: {} };
+    const reject = reason => { summary.rejectionReasons[reason] = (summary.rejectionReasons[reason] ?? 0) + 1; };
     let memories;
     try {
         // Process even a complete payload at the token limit, then mark it for retry below.
@@ -162,21 +247,18 @@ function parseExtraction(text, allowed, maxRecords = Infinity, finish) {
     }
     if (finish === 'max-tokens') summary.responseStatus = 'truncated';
     if (!Array.isArray(memories)) return { records, summary };
+    summary.inputCount = memories.length;
     const locators = createLocatorLookup(allowed);
     const types = ["user", "feedback", "project", "reference"];
     for (const raw of memories) {
-        if (!raw || typeof raw !== "object")
-            continue;
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { reject('invalid_item'); continue; }
         const item = raw;
         const title = typeof item.title === "string" ? item.title.trim() : "";
         const content = typeof item.content === "string" ? item.content.trim() : "";
-        if (!title || !content)
-            continue;
+        if (!title || !content) { reject('missing_title_or_content'); continue; }
         const typeRaw = typeof item.type === "string" ? item.type : "project";
         const type = types.includes(typeRaw) ? typeRaw : "project";
         const scopeRaw = typeof item.scope === "string" ? item.scope : type === "user" ? "user" : "project";
-        if (records.length >= maxRecords)
-            break;
         const offered = [
             ...(Array.isArray(item.evidenceRefs) ? item.evidenceRefs.map(locators.coordinate) : item.evidenceRefs == null ? [] : [undefined]),
             ...(Array.isArray(item.evidence) ? item.evidence.map(locators.text) : item.evidence == null ? [] : [undefined]),
@@ -184,6 +266,12 @@ function parseExtraction(text, allowed, maxRecords = Infinity, finish) {
         if (!offered.length) summary.recordsWithoutLocator++;
         const matched = offered.filter(Boolean);
         summary.locatorsRejected += offered.length - matched.length;
+        const refs = validation.requireVerifiedEvidence ? matched.filter(ref => ref.verified === true) : matched;
+        if (validation.requireVerifiedEvidence && !refs.length) { reject('missing_verified_evidence'); continue; }
+        const confidence = typeof item.confidence === 'number' ? Math.max(0, Math.min(1, item.confidence)) : 0.7;
+        if (confidence < (validation.minConfidence ?? 0)) { reject('below_min_confidence'); continue; }
+        summary.passedCount++;
+        if (records.length >= maxRecords) continue;
         records.push({
             title: title.slice(0, 200),
             description: typeof item.description === "string" ? item.description.slice(0, 200) : title.slice(0, 200),
@@ -194,16 +282,18 @@ function parseExtraction(text, allowed, maxRecords = Infinity, finish) {
             tags: Array.isArray(item.tags) ? item.tags.filter((t) => typeof t === "string").slice(0, 12) : [],
             entities: Array.isArray(item.entities) ? item.entities.filter((t) => typeof t === "string").slice(0, 12) : [],
             importance: typeof item.importance === "number" ? Math.max(0, Math.min(10, item.importance)) : 5,
-            confidence: typeof item.confidence === "number" ? Math.max(0, Math.min(1, item.confidence)) : 0.7,
+            confidence,
             links: Array.isArray(item.links) ? item.links.filter((t) => typeof t === "string").slice(0, 8) : [],
             supersedes: Array.isArray(item.supersedes)
                 ? item.supersedes.filter((t) => typeof t === "string" && /^mem_[0-9A-Z]{26}$/i.test(t)).slice(0, 8)
                 : [],
-            evidenceRefs: evidenceRefs(matched),
+            evidenceRefs: evidenceRefs(refs),
             aliases: aliasesOf(item.aliases),
             ...(typeof item.pendingKey === 'string' ? {pendingKey:item.pendingKey} : {}),
         });
     }
+    if (summary.responseStatus === 'ok' && summary.inputCount > 0 && summary.passedCount === 0)
+        summary.responseStatus = 'all_invalid';
     return { records, summary };
 }
 /** One bounded extraction call. Returns [] when the LLM is absent or output is unusable. */
@@ -266,7 +356,7 @@ export async function runExtractionAttempt(llm, config, input) {
     const startedAt = Date.now();
     if (!llm)
         return { records: [], responseStatus: 'no-llm' };
-    const { text: digest, refs, lineCount } = digestBatch(input.messages, 6000, input.sessionId);
+    const { text: digest, refs, lineCount } = extractionDigest(input.messages, input.sessionId, input.digestWindow);
     const digestChars = digest.length;
     if (digestChars < (config.write?.minDigestChars ?? 500))
         return { records: [], responseStatus: 'digest-too-small' };
@@ -333,7 +423,7 @@ export async function runExtractionAttempt(llm, config, input) {
     const request = {
         // Caller hint only: adapters fall back to prompt.length when absent.
         meta: { digestChars },
-        system: `${asset.system}\nExtend the output schema and examples above with evidenceRefs and aliases. The session is ${JSON.stringify(input.sessionId ?? null)}. In [turn N], N is the event sequence number, not a conversation turn number. Do not use N to infer conversation length. Every memory supported by marked lines must include 1–3 locators copied from those lines as evidence: ["role@turn-N"] or evidenceRefs: [{"session": session, "seq": N}]. For example, [turn 1234] user: ... becomes "user@turn-1234". If only unmarked lines support the memory, use []. Never invent locators. Required field on each memory: "aliases": string[]. Copy short alternative user phrasings supported by the transcript, e.g. {"title":"原文区","aliases":["会话备份放哪"]}. Use [] without a supported phrasing.`,
+        system: `${asset.system}\n${asset.system === DEFAULT_EXTRACT_PROMPT ? "" : "Extend the output schema and examples above with evidenceRefs and aliases. "}The session is ${JSON.stringify(input.sessionId ?? null)}. In [turn N], N is the event sequence number, not a conversation turn number. Do not use N to infer conversation length. Every memory supported by marked lines must include 1–3 locators copied from those lines as evidence: ["role@turn-N"] or evidenceRefs: [{"session": session, "seq": N}]. For example, [turn 1234] user: ... becomes "user@turn-1234". If only unmarked lines support the memory, use []. Never invent locators. Required field on each memory: "aliases": string[]. Copy short alternative user phrasings supported by the transcript, e.g. {"title":"原文区","aliases":["会话备份放哪"]}. Use [] without a supported phrasing.`,
         prompt: input.evidenceOnly ? userPrompt+'\nResolve only the following pending slots using supported event coordinates. Copy the slot key into pendingKey, even if you rewrite the title. Omit unrelated memories: '+JSON.stringify(input.evidenceOnly) : userPrompt,
         temperature: 0,
         purpose: 'extraction',
@@ -410,7 +500,9 @@ export async function runExtractionAttempt(llm, config, input) {
             timeoutMs,
         });
     }
-    const { records, summary } = parseExtraction(response.text, refs, config.write?.maxPerRun ?? 6, response.finish);
+    const validation = input.requireVerifiedEvidence ? {requireVerifiedEvidence: true, minConfidence: config.write?.minConfidence} : undefined;
+    const { records, summary } = parseExtraction(response.text, refs, config.write?.maxPerRun ?? 6, response.finish, validation);
+    const counts = {inputCount: summary.inputCount, passedCount: summary.passedCount, rejectionReasons: summary.rejectionReasons};
     const measured = { ...cost(), finish: response.finish ?? null, responseChars: response.text.length, model: response.model ?? null };
     try {
         config.log?.('info', 'extract.evidence', {
@@ -444,9 +536,9 @@ export async function runExtractionAttempt(llm, config, input) {
         catch {
             // Observability must not change extraction results.
         }
-        return { records: [], parsedRecords: records.length, responseStatus: 'truncated', ...measured };
+        return { records: [], parsedRecords: records.length, responseStatus: 'truncated', ...counts, ...measured };
     }
-    return { records, responseStatus: summary.responseStatus, ...measured };
+    return { records, responseStatus: summary.responseStatus, ...counts, ...measured };
 }
 /** Read a session journal file back into messages (adapter-free harnesses). */
 export async function readSessionJournal(file) {

@@ -1,7 +1,11 @@
 /** Public surface of @harnmem/core. Harness adapters should import from here only. */
 export declare function assertSourceAdapterVersion(expected:string):Promise<void>;
+export { isCurrentlyValid } from "./retrieval.js";
 export declare function lockHome<T>(store:{home:string}, fn:()=>Promise<T>, recover:false):Promise<T>;
 export * from './lexical-source.js';
+export declare function redactTextV1(text: string): string;
+export declare function credentialField(key: unknown, value: unknown): boolean;
+export declare function redactedEntries<K extends string | symbol>(keys: K[]): [K, string | symbol][];
 export { HarnMem, type SessionStartInput } from "./harnmem.js";
 export type { BudgetConfig, ConsolidateOptions, ConsolidationReport, ContextBlock, ContextReason, HarnMemConfig, ExtractLlmConfig, ExtractResult, ExtractStatus, DedupeSuggestion, ForgetResult, GovernanceConfig, HarnessId, ImportOptions, ImportRecord, ImportResult, LlmFn, LlmRequest, LlmResponse, MemoryCategory, MemoryRecord, MemoryScope, MemorySource, MemoryStatus, MemoryType, ReadOptions, ReadResult, RestoreResult, RetrievalConfig, SearchHit, SearchOptions, SearchResult, ScoreParts, SessionEndInput, Stats, TranscriptMessage, WriteAction, WriteConfig, WriteInput, WriteResult, } from "./types.js";
 export { HARNMEM_API_VERSION } from "./types.js";

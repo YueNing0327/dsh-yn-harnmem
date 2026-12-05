@@ -102,9 +102,9 @@ export async function searchNotes(t,args,limit,postRead=false){
   shards(){return shards}
   rankAuthored(layers,terms,eligible){for(const layer of layers)layer.records=groups.get(layer.shard.name).records;return super.rankAuthored(layers,terms,eligible)}
  }
- const retriever=new SnapshotRetriever({config:{...config,sharedDir:undefined},index:{get:async s=>indexes.get(s)},store,getProjectId:()=>t.c.domain,loadSynonyms:()=>t.s.synonyms??new Map()});
+ const retriever=new SnapshotRetriever({allowSensitive:t.sensitive===true,config:{...config,sharedDir:undefined},index:{get:async s=>indexes.get(s)},store,getProjectId:()=>t.c.domain,loadSynonyms:()=>t.s.synonyms??new Map()});
  const query=bounded(args.query,2048);
- const result=await retriever.search({query,limit,scope:args.scope??'all',includeArchived:args.include_archived===true,includeSensitive:t.sensitive,...(args.entity?{entity:String(args.entity).toLowerCase()}:{}),...(t.historical?{asOf:t.at}:{}),debug:true});
+ const result=await retriever.search({query,limit,scope:args.scope??'all',includeArchived:args.include_archived===true,...(args.entity?{entity:String(args.entity).toLowerCase()}:{}),...(t.historical?{asOf:t.at}:{}),debug:true});
  const hits=result.results.map(h=>rows.get(h.id)).filter(Boolean);
  // Post-read adjudication uses the authorized ranking, never the legacy refusal.
  if(postRead)return {abstained:false,lowConfidence:false,hits};

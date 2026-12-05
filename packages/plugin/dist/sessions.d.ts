@@ -64,9 +64,12 @@ export declare class SessionManager {
     textFor(agent: HostAgent | undefined): string;
     /** `agent/created` — open the engine and inject the first snapshot. */
     attach(agent: HostAgent, reason?: "session_start" | "resume"): Promise<AgentSession>;
-    /** Start a background catch-up when a hydrated journal is worth extracting. */
-    private scheduleCatchUp;
-    private runCatchUp;
+    private serialize;
+    private extractNow;
+    extract(state: AgentSession, reason: string, bestEffort?: boolean): Promise<unknown>;
+    unloading?: boolean;
+    beforeCompress(state: AgentSession): Promise<void>;
+    sweepExtraction(keepGoing?: () => boolean, day?: string): Promise<boolean>;
     /**
      * Bridge-safe provider/model strings for logs (never the raw adapter
      * objects, which can carry credentials).

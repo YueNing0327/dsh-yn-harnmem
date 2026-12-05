@@ -93,12 +93,13 @@ export interface MemoryRecord {
     extra?: Record<string, unknown>;
 }
 /** Reasons that trigger a hot-index rebuild. */
-export type ContextReason = "session_start" | "resume" | "compaction" | "day_rollover" | "memory_write" | "manual" | "always";
+export type ContextReason = "session_start" | "resume" | "compaction" | "day_rollover" | "valid_from" | "memory_write" | "manual" | "always";
 export interface RuleCandidate { id:string; triggers:string[]; line:string }
 export interface ContextBlock {
     ruleBytes?:number;
     ruleCandidates?:RuleCandidate[];
     earliestValidTo?: number | null;
+    nextValidFrom?: number | null;
     warnings: string[];
     /** Structured hot-layer findings behind `warnings` (ids/counts only). */
     issues?: import('./retrieval.js').HotIssue[];
@@ -113,9 +114,10 @@ export interface ContextBlock {
     tokensEstimate: number;
 }
 export interface SearchOptions {
-    includeSensitive?: boolean;
     /** Project full body from the same committed record used for the excerpt. */
     includeContent?: boolean;
+    /** Project evidence coordinates from the same visible record, on request only. */
+    includeEvidenceRefs?: boolean;
     query: string;
     /** Default 8. */
     limit?: number;
@@ -163,6 +165,7 @@ export interface SearchHit {
     snippet?: string;
     /** Full body, only when includeContent is requested and the record is visible. */
     content?: string;
+    evidenceRefs?: MemoryRecord["evidenceRefs"];
     score: number;
     status: MemoryStatus;
     pool: 'rule' | 'profile';
@@ -173,6 +176,8 @@ export interface SearchHit {
     parts?: ScoreParts;
 }
 export interface SearchResult {
+    /** Non-enumerable evaluation timestamp for current-mode searches. */
+    readonly currentAt?: number;
     query: string;
     total: number;
     /** Budget-limited, redacted display projection (legacy serialized field). */
@@ -254,7 +259,7 @@ export interface ReadOptions {
     includeHistory?: boolean;
 }
 export interface ReadResult {
-    record: Omit<MemoryRecord,"scope"> & {scope: MemoryScope | "shared"};
+    record: (Omit<MemoryRecord,"scope"> & {scope: MemoryScope | "shared"}) | {id: string; sensitive: true};
     /** Ids of records that link to this one. */
     backlinks: string[];
     /** Older versions when `includeHistory` is true. */
@@ -342,6 +347,8 @@ export interface SessionEndInput {
     messages: TranscriptMessage[];
     /** Adapter may enrich a copy of the transcript with archived coordinates before extraction. */
     prepareExtraction?: (messages: TranscriptMessage[]) => Promise<TranscriptMessage[]>;
+    /** Adapter requires a verified source coordinate before attempting a write. */
+    requireVerifiedEvidence?: boolean;
     /** Free-form reason ("quit" | "session_end" | ...). */
     reason?: string;
     /** The caller can rebuild this window from its own durable source; a window below minUserMessages then skips the session journal (r2r3.15). */
@@ -379,6 +386,10 @@ export interface ExtractResult {
     skipReason?: string;
     /** Records the model returned before the all-or-nothing truncated drop. */
     parsedRecords?: number;
+    failureReason?: 'all_invalid';
+    inputCount?: number;
+    passedCount?: number;
+    rejectionReasons?: Record<string, number>;
     /** Wall-clock cost of the model call, measured inside core. */
     elapsedMs?: number;
     /** Output ceiling actually requested for this call. */

@@ -442,6 +442,7 @@ export function recordFileName(id) {
 }
 /** Human-readable index line, e.g. `- [Title](mem_x.md) 📌 — description`. */
 export function indexLine(record) {
+    if (record.sensitive || sensitiveText(record)) return `- [敏感记忆](${recordFileName(record.id)})`;
     record = redactFields(record);
     const pin = record.pinned ? " 📌" : "";
     const type = record.type ? `[${record.type}] ` : "";

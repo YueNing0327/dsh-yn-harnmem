@@ -29,6 +29,8 @@ export interface ExtractionInput {
     projectName?: string;
     date: string;
     signal?: AbortSignal;
+    /** Require at least one verified coordinate per output candidate. */
+    requireVerifiedEvidence?: boolean;
 }
 /** Extraction output budget bounds (tokens). */
 export declare const EXTRACT_TOKEN_FLOOR = 4096;
@@ -60,6 +62,9 @@ export interface ExtractionAttempt {
     /** Writes the caller may persist. Always empty when responseStatus is truncated. */
     records: ExtractedMemory[];
     responseStatus: string;
+    inputCount?: number;
+    passedCount?: number;
+    rejectionReasons?: Record<string, number>;
     /** Records parsed from a truncated payload, kept for the log only. */
     parsedRecords?: number;
     elapsedMs?: number;

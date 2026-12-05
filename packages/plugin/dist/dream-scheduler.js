@@ -74,7 +74,7 @@ export class DreamScheduler {
             if(!this.closed) this.timer=setTimeout(()=>this.wake(),Math.max(1,Math.min(ms,MINUTE))).unref();
         });
     }
-    async close() { this.closed=true; clearTimeout(this.timer); this.controller?.abort(Error('scheduler closed')); await this.busy; await this.inFlight; }
+    async close() { this.closed=true; clearTimeout(this.timer); this.controller?.abort(Error('scheduler closed')); await this.busy; await this.inFlight; await this.scanWork; }
     tick(now=this.clock()) {
         if(this.inFlight) return this.inFlight;
         this.inFlight=this.step(now).finally(()=>{this.inFlight=null;});
@@ -92,6 +92,26 @@ export class DreamScheduler {
         // Never steal from a living/unknown process even after a long event-loop pause.
         return expires>now || pidAlive(run.pid);
     }
+    // One due-date cursor on the existing calendar tick. Do not hold the home
+    // lock across model calls. A process that exits leaves its claim recoverable.
+    async scanDue(day){
+        if(!this.manager.settings.autoExtract || !this.manager.sweepExtraction)return;
+        const claim=await this.locked(async()=>{
+            const ledger=await load(this.file);
+            if(ledger.extractedThrough>=day || ledger.extractOwner && pidAlive(ledger.extractOwner.pid))return;
+            ledger.extractOwner={pid:process.pid,id:randomUUID()};
+            await save(this.file,ledger);return ledger.extractOwner.id;
+        });
+        if(!claim)return;
+        let finished=false;
+        try{finished=await this.manager.sweepExtraction(()=>!this.closed && this.idle(this.clock(),'judgment'),day);}
+        finally{await this.locked(async()=>{
+            const ledger=await load(this.file);
+            if(ledger.extractOwner?.id!==claim)return;
+            if(finished)ledger.extractedThrough=day;
+            delete ledger.extractOwner;await save(this.file,ledger);
+        });}
+    }
     async step(now) {
         if(this.closed || !this.cfg.dreamSchedule || this.manager.settings.readOnly) return Infinity;
         await fs.mkdir(this.dir,{recursive:true});
@@ -100,6 +120,19 @@ export class DreamScheduler {
             try { await fs.readFile(join(this.dir,'ledger.json'),'utf8'); } catch(e) { if(e.code!=='ENOENT') throw e; }
             this.legacyChecked=true;
         }
+        const due=calendar(now,this.cfg.dreamTime??'23:00').day;
+        if(this.idle(now,'judgment') && this.scannedDay!==due){
+            // Limit time spent on scanning in the calendar tick, including disk I/O.
+            // Keep the claim until the in-flight window settles; close() joins it.
+            if(!this.scanWork){
+                this.scanWork=this.scanDue(due).finally(()=>{this.scanWork=null;});
+            }
+            let timeout;
+            try{await Promise.race([this.scanWork,new Promise(resolve=>{timeout=setTimeout(resolve,this.manager.settings.calendarBudgetMs??30000);})]);}
+            finally{clearTimeout(timeout);}
+            if((await load(this.file)).extractedThrough===due)this.scannedDay=due;
+        }
+        if(this.closed)return Infinity;
         const signals=await this.readSignals({home:this.manager.settings.home,now});
         const reserved=await this.locked(async()=>{
             const ledger=await load(this.file), {day,next}=calendar(now,this.cfg.dreamTime ?? '23:00');
@@ -111,7 +144,7 @@ export class DreamScheduler {
             }
             const candidates=classifySignals(signals,ledger,now,this.options.debtThreshold,this.missingDisplayThreshold);
             // One fallback for the latest due date; never replay every missed day.
-            const fallback=(!ledger.fallbackThrough || ledger.fallbackThrough<day) && !(ledger.days[day]>0) && !(ledger.days[today]>0);
+            const fallback=(!ledger.fallbackThrough || ledger.fallbackThrough<day);
             let chosen;
             for(const lane of ['mechanical','judgment']) {
                 let run=ledger.runs[lane];
@@ -206,7 +239,7 @@ export class DreamScheduler {
                         ledger.evidence[evidenceKey(s)]=run.id;
                     }
                 }
-                if(run.lane==='judgment') ledger.fallbackThrough=calendar(now,this.cfg.dreamTime??'23:00').day;
+                if(run.lane==='judgment') ledger.fallbackThrough=run.dueDay??calendar(run.startedAt,this.cfg.dreamTime??'23:00').day;
                 if(current.deferredBatch)ledger.runs[run.lane]=current.deferredBatch;
                 // Result bodies can contain memory text: persist counts only.
                 current.summary={changed:Number.isFinite(result.changed)?result.changed:null,pending:Number.isFinite(result.pending)?result.pending:null};

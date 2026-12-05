@@ -9,11 +9,14 @@
  * (docs/research/dsh-write-silence-2026-10-23.md §2.1).
  */
 import { searchObservation, observeRead, observeWrite } from './shadow-session.js';
-import {prepareRawIndex,searchRaw,joinRaw,readRawPage,rawSearchHealth} from './raw-channel.js';
+import {rawCandidates,readRawPage,rawSearchHealth} from './raw-channel.js';
+import {packCandidates} from './search-fusion.js';
+import { prepareQueryEvidence, finishQueryEvidence } from './query-evidence.js';
 import { fixedSearchWire } from './main-search-wire.js';
 import {renderRawStatus} from './raw-status.js';
-import { validateRefs, auditMemory, evidenceReport } from "./archive.js";
+import { validateRefs, auditMemory, evidenceReport, noteSourceReader } from "./archive.js";
 import { dream } from "./dream.js";
+import { redactRawText } from "./redaction.js";
 import { errorMessage } from "./snapshot.js";
 import { selectFold, personalFact, cutSafe } from "./search-fold.js";
 const ANCHOR_REASONS = ['seed', 'preference', 'external', 'general'];
@@ -100,7 +103,7 @@ function renderLegacy(result, readTool = "harnmem_read", searchContentBudget = 0
             ...(hit.pinned ? { pinned: true } : {}),
             ...(hit.status !== "active" ? { status: hit.status } : {}),
             ...(hit.historical ? { historical: true } : {}),
-            updated: formatTimestamp(hit.updated),
+            ...(hit.dateLabel ? { dateLabel: hit.dateLabel } : {}),
             };
         }),
         hint: `需要全文用 ${readTool}(id)`,
@@ -125,7 +128,7 @@ export function renderSearch(result, readTool = "harnmem_read", searchContentBud
     const rowFor = (hit, snippet) => hit.sensitive && !('description' in hit) ? {id: hit.id, title: hit.title, sensitive: true} : {
         ...(hit.sensitive ? {sensitive:true} : {}), id:hit.id, type:hit.type, pool:hit.pool, scope:hit.scope, title:hit.title, description:briefDescription(hit.description),
         ...(snippet ? {snippet} : {}), ...(hit.pinned ? {pinned:true} : {}), ...(hit.status !== 'active' ? {status:hit.status} : {}),
-        ...(hit.historical ? {historical:true} : {}), updated:formatTimestamp(hit.updated)
+        ...(hit.historical ? {historical:true} : {}), ...(hit.dateLabel ? {dateLabel:hit.dateLabel} : {})
     };
     const cap = 4400;
     const rows = [];
@@ -286,6 +289,18 @@ async function engineFor(deps, exec) {
 function unavailable(tool) {
     return `${tool}: harnmem is unavailable in this session (engine could not be opened); no data was changed`;
 }
+function boundedRead(text) {
+    if (Buffer.byteLength(text) <= 8000) return text;
+    const suffix = '\n[回读已截断，后续内容未展示]';
+    let remaining = 8000 - Buffer.byteLength(suffix), end = 0;
+    for (const point of text) {
+        remaining -= Buffer.byteLength(point);
+        if (remaining < 0) break;
+        end += point.length;
+    }
+    return text.slice(0,end) + suffix;
+}
+
 export async function registerTools(deps) {
     // The host's `defineTool` validates the definition. Published rc builds use a
     // stricter schema than the running 0.2.1 host (auto-memory's shipped code uses
@@ -353,7 +368,7 @@ export async function registerTools(deps) {
                 try{return JSON.stringify(await engine.retire(args));}catch(err){return t('retire')+' failed: '+errorMessage(err);}}
         }),
         define({ name: t('dream'), output: stringOutput,
-            description: 'List fresh memory candidates. hours/limit/scope apply to the fresh scan. includeAuto adds all unjudged auto-dream receipts in this home. Alternatively judge one receipt as stored or dropped. Hot and alias reviews preview by default. To commit one reviewed change, provide its id, action or alias and apply:true.',
+            description: 'List fresh memory candidates. hours/limit/scope apply to the fresh scan. includeAuto recovers unjudged auto-dream receipts verified against authorized events. Alternatively judge one receipt as stored or dropped. Hot and alias reviews preview by default. To commit one reviewed change, provide its id, action or alias and apply:true.',
             parameters: {
                 hours: {type:'number'}, limit: {type:'integer'}, scope: {type:'string', enum:['user','project','all']},
                 aliasReview:{type:'object',additionalProperties:false,properties:{id:{type:'string'},alias:{type:'string'},apply:{type:'boolean'}}},
@@ -365,8 +380,8 @@ export async function registerTools(deps) {
                 const {engine, state} = await engineFor(deps, exec);
                 if (!engine) return unavailable(t('dream'));
                 if (state?.readOnly || engine.config?.readOnly) return 'read-only: reviewed state requires a root agent';
-                try { return JSON.stringify(await dream(engine, args)); }
-                catch (err) { return t('dream') + ' failed: ' + errorMessage(err); }
+                try { return JSON.stringify(await dream(engine, args, undefined, undefined, session => deps.rawLayer?.blocked?.(session) === true || (session === state?.sessionId && state?.sensitive === true))); }
+                catch (err) { return t('dream') + ' failed: ' + redactRawText(errorMessage(err)); }
             },
         }),
         define({ name: t('audit'), output: stringOutput,
@@ -486,12 +501,11 @@ export async function registerTools(deps) {
         define({
             name: t("search"),
             output: stringOutput,
-            description: "Search persistent HarnMem memory (user + current project). Sensitive note hits hide descriptions and bodies by default. Also returns a separately budgeted rawEvidence field of non-sensitive project utterances; raw_page reads longer ranges.",
+            description: "Search persistent HarnMem memory (user + current project). Sensitive note hits never disclose note text. Exact details may be returned as separate, cited verbatim blocks. For current project searches, independently ranks permitted non-sensitive utterances as rawEvidence. Use rawCoordinates with raw_page to verify or continue a passage.",
             parameters: {
                 query: { type: "string", required: true, description: "natural-language query; Chinese is matched by bigram" },
                 limit: { type: "number" },
                 scope: { type: "string", enum: ["user", "project", "all"] },
-                includeSensitive: { type: "boolean", description: "Include sensitive descriptions and body excerpts (default false)" },
                 include_archived: { type: "boolean" },
                 as_of: { type: "string" },
                 entity: { type: "string" },
@@ -510,7 +524,6 @@ export async function registerTools(deps) {
                     query,
                     limit: Math.max(requestedLimit, deps.searchFold !== false && personalFact(query) ? 6 : 0),
                     ...(scopeValue === "user" || scopeValue === "project" || scopeValue === "all" ? { scope: scopeValue } : { scope: "all" }),
-                    ...(args["includeSensitive"] === true ? {includeSensitive: true} : {}),
                     ...(asBoolean(args["include_archived"]) ? { includeArchived: true } : {}),
                     ...(asString(args["as_of"]) ? { asOf: asString(args["as_of"]) } : {}),
                     ...(asString(args["entity"]) ? { entity: asString(args["entity"]) } : {}),
@@ -519,34 +532,58 @@ export async function registerTools(deps) {
                 try {
                     const budget = deps.searchContentBudget ?? 3000;
                     const project = engine.project?.id;
-                    const rawOptions = {project, query, blocked: deps.rawLayer?.blocked, readTool: t('read')};
-                    const eligible = project && options.scope !== 'user' && !options.asOf && !options.entity && !state?.sensitive;
-                    // Overlap archive preparation and note retrieval. Authorize hits only after notes are ready.
-                    const prepared = eligible ? prepareRawIndex(rawOptions).catch(() => {
-                        deps.log.warn('raw.searchUnavailable', {});
-                        return null;
-                    }) : null;
-                    const request = {...options, ...searchObservation(state), ...(budget > 0 ? {includeContent: true} : {})};
+                    const clock = state?.snapshot?.clockNow() ?? engine.config?.now?.() ?? Date.now();
+                    const asOf = options.asOf?.trim();
+                    const latest = asOf ? Math.min(clock, /^\d{4}-\d{2}-\d{2}$/u.test(asOf)
+                        ? Date.parse(asOf + 'T23:59:59.999Z') : /^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:?\d{2})$/u.test(asOf) ? Date.parse(asOf) : NaN) : clock;
+                    if (!Number.isFinite(latest)) return JSON.stringify({results:[],hint:'查询时间不可核查；请使用 ISO 日期或带时区的时间。'});
+                    const blocked = session => state?.sensitive === true || state?.projectId !== project ||
+                        engine.project?.id !== project || deps.rawLayer?.blocked?.(session) === true;
+                    const stillAllowed = session => options.scope !== 'user' && Boolean(project) && !state?.sensitive &&
+                        state?.projectId === project && engine.project?.id === project && (!session || !blocked(session));
+                    const eligible = () => stillAllowed() && options.scope !== 'user' && !asOf && !options.entity;
+                    const parallel = eligible() && !options.includeArchived;
+                    const request = {...options, ...searchObservation(state), includeEvidenceRefs:true, _searchClock:clock,
+                        ...(asOf ? {asOf:latest} : {}), ...(parallel ? {limit:20,_wireCandidates:true} : {}),
+                        ...(budget > 0 ? {includeContent:true} : {})};
                     let proof = null;
-                    if (deps.mainAbstain !== false) {
+                    // A note-only proof cannot establish absence when a legal raw lane is in play.
+                    if (!parallel && deps.mainAbstain !== false) {
                         try {
                             proof = await import('./main-abstain.js');
                             proof.beginMainAbstain(engine, request);
                         } catch { proof = null; }
                     }
-                    const result = await engine.search(request);
-                    const notes = renderSearch({...result, requestedLimit}, t("read"), budget, deps.searchFirstContentLimit, deps.searchFold ?? true);
-                    const wire = deps.mainAbstain === false ? notes : fixedSearchWire(notes);
-                    if (prepared && !state?.sensitive && project === engine.project?.id) {
-                        try {
-                            const raw = await searchRaw(rawOptions, prepared);
-                            // A note-only proof cannot establish absence when the raw channel has evidence.
-                            if (raw?.text && !state?.sensitive && project === engine.project?.id) return joinRaw(wire, raw);
-                        } catch { deps.log.warn('raw.searchUnavailable', {}); }
+                    const [result, raw] = await Promise.all([engine.search(request),parallel
+                        ? rawCandidates({project,query,blocked,latest,searchScope:options.scope}).catch(()=>{deps.log.warn('raw.searchUnavailable',{});return null;}) : null]);
+                    let hits = raw && eligible() ? raw.hits : [];
+                    if (hits.length) {
+                        const allowed = await raw.validate(hits.map(hit=>hit.session));
+                        hits = hits.filter(hit=>eligible()&&allowed.has(hit.session)&&!blocked(hit.session));
                     }
-                    try {
-                        return proof ? await proof.mainAbstain({engine, state, options: request, result, wire}) : wire;
-                    } catch { return wire; }
+                    const read = noteSourceReader({sessionId:state?.sessionId,projectId:project,searchScope:options.scope,latest,
+                        sensitive:state?.sensitive === true}, blocked, true);
+                    const noteOnly = () => fixedSearchWire(renderSearch({...result,requestedLimit},t('read'),budget,deps.searchFirstContentLimit,deps.searchFold??true));
+                    const pack = candidates => packCandidates(result,candidates,{query,latest,readTool:t('read'),requestedLimit,budget,
+                        reserve:result.results.some(hit=>hit.evidenceRefs?.length&&!hit.sensitive)?800:0});
+                    const packed = hits.length ? pack(hits) : null;
+                    const base = packed?.wire ?? (parallel ? pack([]).wire : noteOnly());
+                    const {wire,visible,originalRows,sourceNeeded} = await prepareQueryEvidence(base,{result,query:query.normalize('NFKC'),project,read,stillAllowed,exclude:packed?.rawKeys,
+                        ...(parallel ? {quoteAllowance: Math.max(800, 8000 - Buffer.byteLength(base))} : {})});
+                    if (packed?.rawSessions.size) {
+                        const allowed = await raw.validate([...packed.rawSessions]);
+                        if (!eligible() || [...packed.rawSessions].some(id=>!allowed.has(id)||blocked(id))) {
+                            // Don't retry any of the two batch-2 source reads after a permission race.
+                            const fallback = pack([]).wire;
+                            return fixedSearchWire(fallback);
+                        }
+                    }
+                    let output = wire;
+                    if (proof && !sourceNeeded) {
+                        try { output = await proof.mainAbstain({engine,state,options:request,result,wire}); }
+                        catch { /* Keep the ordinary successful result. */ }
+                    }
+                    return fixedSearchWire(finishQueryEvidence(output,{query,visible,project,result,stillAllowed,originalRows,baseWire:base,rawCandidatesPresent:hits.length>0}));
                 }
                 catch (err) {
                     return `${t("search")} failed: ${errorMessage(err)}`;
@@ -556,12 +593,12 @@ export async function registerTools(deps) {
         define({
             name: t("read"),
             output: stringOutput,
-            description: "Read one HarnMem memory in full by id (backlinks, optionally older versions), or fetch original evidence text for {session,seq} coordinates alone. Coordinates resolve raw archive first, then the legacy DSH archive; they must belong to this session or this project, and a sensitive archive never returns text.",
+            description: "Read one HarnMem memory by id (response capped at 8000 UTF-8 bytes) (backlinks, optionally older versions), or fetch original evidence text for {session,seq} coordinates alone. Coordinates resolve raw archive first, then the legacy DSH archive; they must belong to this session or this project, and a sensitive archive never returns text.",
             parameters: {
                 id: { type: "string" },
                 as_of: { type: "string" },
                 include_history: { type: "boolean" },
-                raw_page: {type:'object', additionalProperties:false, description:'Page through a rawEvidence range in this project. Copy the cursor from search or next.', properties:{session:{type:'string',required:true},from:{type:'integer',required:true},to:{type:'integer',required:true},seq:{type:'integer'},offset:{type:'integer'}}},
+                raw_page: {type:'object', additionalProperties:false, description:'Page through a rawEvidence range in this project. Copy the cursor from search or next.', properties:{session:{type:'string',required:true},from:{type:'integer',required:true},to:{type:'integer',required:true},seq:{type:'integer'},offset:{type:'integer'},end:{type:'integer'},cutoff:{type:'integer'},version:{type:'string'}}},
                 evidence_refs: {
                     type: "array",
                     items: {
@@ -578,8 +615,14 @@ export async function registerTools(deps) {
                     return unavailable(t("read"));
                 const id = asString(args["id"]);
                 if (args.raw_page !== undefined) {
-                    if (id || args.evidence_refs || args.as_of || args.include_history || state?.sensitive || !engine.project?.id) return 'raw_page: unavailable';
-                    try { return await readRawPage({project:engine.project.id, page:args.raw_page, blocked:deps.rawLayer?.blocked, readTool:t('read')}); }
+                    const project=engine.project?.id;
+                    const permitted=()=>project&&state?.projectId===project&&engine.project?.id===project&&!state?.sensitive;
+                    if (id || args.evidence_refs || args.as_of || args.include_history || !permitted()) return 'raw_page: unavailable';
+                    try {
+                        const value=await readRawPage({project,searchScope:'project',page:args.raw_page,latest:state?.snapshot?.clockNow()??engine.config?.now?.()??Date.now(),
+                            blocked:session=>!permitted()||deps.rawLayer?.blocked?.(session)===true,readTool:t('read')});
+                        return permitted()?boundedRead(value):'raw_page: unavailable';
+                    }
                     catch { return 'raw_page: unavailable'; }
                 }
                 const requestedRefs = Array.isArray(args["evidence_refs"]) ? args["evidence_refs"] : [];
@@ -592,7 +635,7 @@ export async function registerTools(deps) {
                     try {
                         const report = await evidenceReport(null, scope, { verify: false, refs: requestedRefs });
                         const header = "evidence: original text for the requested coordinates; authority is this session or this project";
-                        return [t("read") + ": no memory requested", ...renderEvidence(report, t("read"), header)].join(String.fromCharCode(10));
+                        return boundedRead([t("read") + ": no memory requested", ...renderEvidence(report, t("read"), header)].join("\n"));
                     }
                     catch (err) {
                         return `${t("read")} failed: ${errorMessage(err)}`;
@@ -607,7 +650,8 @@ export async function registerTools(deps) {
                         ...(asOf ? { asOf } : {}),
                     });
                     if (!result)
-                        return `no memory ${id}`;
+                        return boundedRead(`no memory ${id}`);
+                    if (result.record.sensitive === true) return JSON.stringify({id:result.record.id,sensitive:true});
                     observeRead(state,id);
                     const rendered = renderRecord(result.record, result.backlinks, result.history?.length ?? 0, Boolean(asOf), t("read"));
                     let report = null;
@@ -617,7 +661,7 @@ export async function registerTools(deps) {
                     catch (err) {
                         deps.log.warn("tool.evidenceReportFailed", { error: errorMessage(err) });
                     }
-                    return report ? [rendered, ...renderEvidence(report, t("read"))].join("\n") : rendered;
+                    return boundedRead(report ? [rendered, ...renderEvidence(report, t("read"))].join("\n") : rendered);
                 }
                 catch (err) {
                     return `${t("read")} failed: ${errorMessage(err)}`;

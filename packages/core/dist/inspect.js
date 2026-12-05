@@ -642,7 +642,7 @@ export class MemoryInspector {
         const rows = [];
         for (const snapshot of snapshots) {
             for (const record of snapshot.records) {
-                rows.push(this.row(record, snapshot.shard, names, snapshot.sizes.get(record.id) ?? 0));
+                if (!record.sensitive) rows.push(this.row(record, snapshot.shard, names, snapshot.sizes.get(record.id) ?? 0));
             }
         }
         if (options.includeInactive !== false && requested !== 'shared') {
@@ -650,7 +650,7 @@ export class MemoryInspector {
             for (const {record, bytes} of await this.#store.readTrash()) {
                 const shard = this.#store.shardRef(record.scope, record.project);
                 if ((requested !== 'all' && requested !== shard.name) || seen.has(record.id)) continue;
-                rows.push(this.row(record, shard, names, bytes));
+                if (!record.sensitive) rows.push(this.row(record, shard, names, bytes));
                 seen.add(record.id);
             }
         }
@@ -686,6 +686,7 @@ export class MemoryInspector {
         if (!found)
             return null;
         const { snapshot, record } = found;
+        if (record.sensitive) return null;
         const shared = snapshot.shard.scope === "shared";
         const filePath = shared ? join(this.sharedDir, recordFileName(record.id)) : this.#store.recordPath(snapshot.shard, record.id);
         const raw = shared && !snapshot.sizes.get(record.id) ? null : committedView(this.#store,shared ? this.sharedDir : undefined).optional(filePath);
@@ -713,7 +714,7 @@ export class MemoryInspector {
                 if (!next || seen.has(next.record.id))
                     break;
                 seen.add(next.record.id);
-                chain.push(this.row(next.record, next.shard, names, next.size));
+                if (!next.record.sensitive) chain.push(this.row(next.record, next.shard, names, next.size));
                 cursor = next.record;
             }
             memory.history = chain;
@@ -728,7 +729,7 @@ export class MemoryInspector {
         const registry = await this.registry();
         return this.renderContext(options, projectNameMap(registry));
     }
-    /** Verbatim private MEMORY.md or an in-memory index for the shared layer. */
+    /** Safe index projection from records, not historical MEMORY.md bytes. */
     async indexText(options = {}) {
         return stableRead(this.#store,this.sharedDir,()=>this.#indexText(options));
     }
@@ -744,12 +745,14 @@ export class MemoryInspector {
                 const text = lines.length ? lines.join("\n") + "\n" : "";
                 return { shard: "shared", label: "shared", path: "shared (in memory)", text, bytes: Buffer.byteLength(text, "utf8") };
             }
+            const lines = snapshot.records.filter(r => r.status === "active").map(indexLine);
+            const text = snapshot.indexText == null ? "" : ["# Memory Index", "", ...lines, ""].join("\n");
             return {
                 shard: snapshot.shard.name,
                 label: this.labelOf(snapshot.shard, names),
                 path: posix(relative(this.home, this.#store.indexFile(snapshot.shard))),
-                text: snapshot.indexText ?? "",
-                bytes: snapshot.indexBytes,
+                text,
+                bytes: Buffer.byteLength(text, "utf8"),
             };
         });
         const text = parts.length === 0

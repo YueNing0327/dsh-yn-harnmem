@@ -4,15 +4,15 @@
 
 ## 安装
 
-本文按已装好 **plugin `0.4.55-r2r3.15` + core `0.4.55-r2r3.15`** 的配置说明，`sourceBridge` 保持关闭，使用常规记忆工具。
+本次发行版为 **plugin `0.4.55-r2r3.27` + core `0.4.55-r2r3.27`**。两包应成对使用。`sourceBridge` 保持关闭，使用常规记忆工具。
 
 只在符合以下依赖范围的 Windows 桌面版 DSH 上实测过：插件列出的 `@deepseek-ai/dsh-*` 宿主包要求 `>=0.1.5-rc.2 <0.3.0`，`@deepseek-ai/cordis` 要求 `>=4.0.2 <5.0.0`。Linux 和 macOS 有非 Windows 代码分支，但没有实测。
 
 **用本地 tgz 安装。** 先取得本节指定版本的两个发布 tgz，不能用仓库源码压缩包代替。以下适用于由 pnpm 管理、采用 `nodeLinker: hoisted` 的已有桌面 profile（如 `~/.dsh/profiles/<名字>`），不用 npm。实测的是隔离副本上的脚本安装和回退；下面的手工步骤按相同的依赖关系整理，未逐条实机验证。
 
 1. **停机、备份。** 完全退出 DSH，等正在操作该 profile 的 pnpm 进程结束。把整个 `<profile>`（含隐藏文件与 `node_modules`）和 `~/.harnmem` 备份到别处；改过目录的，备份实际记忆库和原文区。下面都在目标 `<profile>` 中操作，使用该 profile 原有版本的 pnpm。
-2. **先装 core。** 在 profile 下建 `harnmem-pkgs/`，放入配套的两个 tgz，并保留它们。在 `pnpm-workspace.yaml` 的现有 `overrides` 下设置 `'@harnmem/core': 'file:./harnmem-pkgs/harnmem-core-0.4.55-r2r3.15.tgz'`（没有该段就添加，其他项保留）。运行 `pnpm add -w --offline --ignore-scripts ./harnmem-pkgs/harnmem-core-0.4.55-r2r3.15.tgz`。离线安装要求其他依赖已在 pnpm 缓存里；报缺包就先停下，不要重启半装好的 profile。
-3. **再装 plugin。** 在 `<profile>/package.json` 的 `dependencies` 中把 `dsh-harnmem` 设为 `file:./harnmem-pkgs/dsh-harnmem-0.4.55-r2r3.15.tgz`。若上一步是首次把 core 加为直接依赖，现在只删这条临时记录，保留 workspace 的 core 覆盖项；插件会依赖它。在同一文件的 `dsh.profile.bundles` 数组中加入 `"dsh-harnmem"`，已有则不重复。运行 `pnpm install --offline --ignore-scripts --no-frozen-lockfile`。让 pnpm 更新 `pnpm-lock.yaml` 和安装目录中的锁，不手改；核对锁中 plugin 的依赖指向上述 core tgz。插件自带的 `dsh.bundle.patch` 会让宿主加载包内的 `cordis.patch.yml`，不要覆盖 profile 自己的同名文件。
+2. **先装 core。** 在 profile 下建 `harnmem-pkgs/`，放入配套的两个 tgz，并保留它们。在 `pnpm-workspace.yaml` 的现有 `overrides` 下设置 `'@harnmem/core': 'file:./harnmem-pkgs/harnmem-core-0.4.55-r2r3.27.tgz'`（没有该段就添加，其他项保留）。运行 `pnpm add -w --offline --ignore-scripts ./harnmem-pkgs/harnmem-core-0.4.55-r2r3.27.tgz`。离线安装要求其他依赖已在 pnpm 缓存里；报缺包就先停下，不要重启半装好的 profile。
+3. **再装 plugin。** 在 `<profile>/package.json` 的 `dependencies` 中把 `dsh-harnmem` 设为 `file:./harnmem-pkgs/dsh-harnmem-0.4.55-r2r3.27.tgz`。若上一步是首次把 core 加为直接依赖，现在只删这条临时记录，保留 workspace 的 core 覆盖项；插件会依赖它。在同一文件的 `dsh.profile.bundles` 数组中加入 `"dsh-harnmem"`，已有则不重复。运行 `pnpm install --offline --ignore-scripts --no-frozen-lockfile`。让 pnpm 更新 `pnpm-lock.yaml` 和安装目录中的锁，不手改；核对锁中 plugin 的依赖指向上述 core tgz。插件自带的 `dsh.bundle.patch` 会让宿主加载包内的 `cordis.patch.yml`，不要覆盖 profile 自己的同名文件。
 4. **重启、验收。** 先核对 `<profile>/node_modules/@harnmem/core/package.json` 和 `<profile>/node_modules/dsh-harnmem/package.json` 的 `version` 与本节开头一致；再重启 DSH，在调试日志中确认 `plugin.ready`，并查看 `harnmem_search` 是否可用。就绪日志本身不含版本号。
 5. **回退。** 完全退出 DSH，把当前 profile 移到一旁，恢复升级前的整个 profile，再重启核对旧版本。只回退插件不必覆盖记忆库；若还要撤销数据变更，先另存升级后新增的数据，再恢复相应的记忆库或原文区备份。
 
@@ -41,6 +41,8 @@
 | Ornn | 通过率 85.85%（83.3%–88.4%） | 只适用于这次端到端答题，提交包另按加权综合分计。 |
 
 ## 已知局限与下一步
+
+- **`0.4.55-r2r3.27` 审计恢复。** 恢复归档后、截尾前，若旧版插件或手工编辑绕过 home 锁补上 LF 并追加完整行，恢复可能按先前取得的位置截掉新行。遵守同一 home 锁的写者不会进入这个窗口。
 
 - **主路径拒答。** `mainAbstain` 默认开启，主路径遇到可能缺证的查询会先核实原文范围；证据不足时在结果上标「低置信」并照常给出候选，不是空结果。这个标记只说明这次检索的支撑不足，不代表笔记里没有相关内容。`sourceBridge` 仍保持关闭。
 - **`r2r3.15` 相对 `r2r3.14` 的变化。** 检索路径逐字节相同，检索耗时没有改善；收益在别处——短窗会话结束跳过 journal 读写（p50 `4.07/3.07/3.88ms → 2.01/2.06/1.99ms`），不支持所选档位的思考请求失败数从 `141` 降到 `3`。

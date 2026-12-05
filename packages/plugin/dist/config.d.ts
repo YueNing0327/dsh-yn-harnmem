@@ -40,6 +40,9 @@ export interface DshHarnMemConfig {
     hotEntries?: number;
     /** Total characters assembled into search result body snippets; 0 preserves legacy output. */
     searchContentBudget?: number;
+    rawFallbackMinNotes?: number;
+    rawFallbackMinScore?: number;
+    rawFallbackMaxPercent?: number;
     searchFirstContentLimit?: number;
     /** Apply frozen M conversation-turn folding to explicit search rendering. */
     searchFold?: boolean;
@@ -47,6 +50,10 @@ export interface DshHarnMemConfig {
     maxPinnedRule?: number;
     maxPinnedProfile?: number;
     maxPinned?: number;
+    extractEveryTurns?: number;
+    compressWaitMs?: number;
+    calendarMaxWindows?: number;
+    calendarBudgetMs?: number;
     autoExtract?: boolean;
     projectScope?: boolean;
     llmTimeoutMs?: number;
@@ -83,12 +90,19 @@ export interface EffectiveSettings {
     injectMaxTokens: number;
     hotEntries: number;
     searchContentBudget: number;
+    rawFallbackMinNotes: number;
+    rawFallbackMinScore: number;
+    rawFallbackMaxPercent: number;
     searchFirstContentLimit: number;
     searchFold: boolean;
     mainAbstain: boolean;
     maxPinnedRule: number;
     maxPinnedProfile: number;
     quotas: Pick<DshHarnMemConfig, "maxPinned" | "maxPinnedRule" | "maxPinnedProfile">;
+    extractEveryTurns: number;
+    compressWaitMs: number;
+    calendarMaxWindows: number;
+    calendarBudgetMs: number;
     autoExtract: boolean;
     projectScope: boolean;
     llmTimeoutMs: number;
@@ -123,10 +137,17 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
     injectMaxTokens: Schema<number, number, "defined">;
     hotEntries: Schema<number, number, "defined">;
     searchContentBudget: Schema<number, number, "defined">;
+    rawFallbackMinNotes: Schema<number, number, "defined">;
+    rawFallbackMinScore: Schema<number, number, "defined">;
+    rawFallbackMaxPercent: Schema<number, number, "defined">;
     searchFirstContentLimit: Schema<number, number, "defined">;
     maxPinnedRule: Schema<number>;
     maxPinnedProfile: Schema<number>;
     maxPinned: Schema<number>;
+    extractEveryTurns: Schema<number, number, "defined">;
+    compressWaitMs: Schema<number, number, "defined">;
+    calendarMaxWindows: Schema<number, number, "defined">;
+    calendarBudgetMs: Schema<number, number, "defined">;
     autoExtract: Schema<boolean, boolean, "defined">;
     projectScope: Schema<boolean, boolean, "defined">;
     llmTimeoutMs: Schema<number, number, "defined">;
@@ -153,10 +174,17 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
     injectMaxTokens: Schema<number, number, "defined">;
     hotEntries: Schema<number, number, "defined">;
     searchContentBudget: Schema<number, number, "defined">;
+    rawFallbackMinNotes: Schema<number, number, "defined">;
+    rawFallbackMinScore: Schema<number, number, "defined">;
+    rawFallbackMaxPercent: Schema<number, number, "defined">;
     searchFirstContentLimit: Schema<number, number, "defined">;
     maxPinnedRule: Schema<number>;
     maxPinnedProfile: Schema<number>;
     maxPinned: Schema<number>;
+    extractEveryTurns: Schema<number, number, "defined">;
+    compressWaitMs: Schema<number, number, "defined">;
+    calendarMaxWindows: Schema<number, number, "defined">;
+    calendarBudgetMs: Schema<number, number, "defined">;
     autoExtract: Schema<boolean, boolean, "defined">;
     projectScope: Schema<boolean, boolean, "defined">;
     llmTimeoutMs: Schema<number, number, "defined">;

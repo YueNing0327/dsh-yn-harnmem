@@ -12,7 +12,7 @@ import { emitHotAudit } from "./hot-audit.js";
 /** Budget for an async rebuild on the pre-step fast path (08 §3). */
 export const PRE_STEP_BUDGET_MS = 300;
 /** Rebuild reasons that may name themselves in an audit row; all else is "other". */
-const AUDIT_REASONS = new Set(["session_start", "resume", "compaction", "memory_write", "day_rollover", "always"]);
+const AUDIT_REASONS = new Set(["session_start", "resume", "compaction", "memory_write", "day_rollover", "valid_from", "always"]);
 const auditReason = (reason) => AUDIT_REASONS.has(reason) ? reason : "other";
 export function sha256(text) {
     return createHash("sha256").update(text, "utf8").digest("hex");
@@ -63,7 +63,7 @@ export class SnapshotManager {
                 bytes: Buffer.byteLength(block.text ?? "", "utf8"),
                 tokens: Number.isFinite(block.tokensEstimate) ? block.tokensEstimate : 0,
                 ids: Array.isArray(block.ids) ? block.ids.length : 0,
-            }, this.engine, "withheld|" + (this.snap?.sha ?? "block"));
+            }, this.engine, "withheld|" + (this.snap?.sha ?? "block"), this.log);
             return "";
         }
         return block?.text ?? "";
@@ -97,7 +97,7 @@ export class SnapshotManager {
             tokens: Number.isFinite(block.tokensEstimate) ? block.tokensEstimate : 0,
             ids: Array.isArray(block.ids) ? block.ids.length : 0,
             withheld: this.withheld.has(block) ? 1 : 0,
-        }, this.engine, snapshot.sha);
+        }, this.engine, snapshot.sha, this.log);
         return snapshot;
     }
     /**
@@ -118,7 +118,9 @@ export class SnapshotManager {
             await this.inflight;
             return;
         }
-        const effective = dayChanged ? "day_rollover" : this.dirty ? this.dirtyReason : reason;
+        const block = this.snap?.block;
+        const activationDue = block?.nextValidFrom != null && this.clockNow() >= block.nextValidFrom;
+        const effective = dayChanged ? "day_rollover" : this.dirty ? this.dirtyReason : activationDue ? "valid_from" : reason;
         const sequence = ++this.refreshSequence;
         const work = (async () => {
             const startedAt = this.now();
@@ -141,7 +143,7 @@ export class SnapshotManager {
                 this.log.warn("snapshot.failed", { reason: effective, error: errorMessage(err) });
                 // Code only: an error message can carry a path or a record body.
                 const code = typeof err?.code === "string" && /^[A-Z][A-Z0-9_]{1,31}$/.test(err.code) ? err.code : null;
-                emitHotAudit("hot_refresh_failed", { reason: auditReason(effective), code }, this.engine, code ?? "failed");
+                emitHotAudit("hot_refresh_failed", { reason: auditReason(effective), code }, this.engine, code ?? "failed", this.log);
             }
         })();
         this.inflight = work;
@@ -159,7 +161,7 @@ export class SnapshotManager {
                         reason: auditReason(effective),
                         budgetMs,
                         bytes: Buffer.byteLength(this.snap?.block?.text ?? "", "utf8"),
-                    }, this.engine, auditReason(effective) + "|" + budgetMs);
+                    }, this.engine, auditReason(effective) + "|" + budgetMs, this.log);
                     // Keep `dirty` so the next pre-step retries; `work` keeps running in
                     // the background and its result is adopted when it settles.
                 }

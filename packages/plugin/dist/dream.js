@@ -1,7 +1,8 @@
 import { promises as fs } from 'node:fs';
 import { join, relative, isAbsolute, sep } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import { archives, readArchive } from './archive.js';
+import { archives, readArchive, rawOwners, validCoordinate } from './archive.js';
+import {redactRawText} from './redaction.js';
 import {redactFields} from '@harnmem/core';
 
 export const explicitAlias = s => /^(?:记住[，,：:]?\s*)?(mem_[\w-]+)\s*(?:的别名是|又名|也叫|alias:)\s*([\p{L}\p{N}_-]{1,32})$/iu.exec(s);
@@ -76,18 +77,20 @@ async function receiptState(file, valid) {
     try { return valid(JSON.parse(text)) ? 'valid' : 'corrupt'; } catch { return 'corrupt'; }
 }
 // Called under the home lock. Keep damaged bytes for review before retrying.
-async function publishReceipt(file,value,valid) {
+async function publishReceipt(file,value,valid,authorize,onPublished) {
     const status=await receiptState(file,valid);
     if(status==='valid') return 'valid';
     const tmp=file+'.'+randomUUID()+'.tmp';
     try {
         await fs.writeFile(tmp,JSON.stringify(value)+'\n',{flag:'wx',flush:true});
+        if(authorize && !await authorize()) return 'denied';
         if(status==='corrupt') await fs.rename(file,file+'.'+randomUUID()+'.corrupt');
         await fs.rename(tmp,file);
+        onPublished?.();
         return status;
     } finally {await fs.rm(tmp,{force:true});}
 }
-export async function pendingAuto(root) {
+async function pendingAuto(root) {
     const reviewed=join(root,'reviewed'), judged=join(root,'judged'), done=new Set();
     const autoCandidates=[],unreadable=[],corrupt=[];
     for (const name of await receiptFiles(judged)) {
@@ -100,14 +103,17 @@ export async function pendingAuto(root) {
     }
     return {autoCandidates,unreadable,...(corrupt.length?{corrupt}:{})};
 }
-async function judgeAuto(engine,root,input) {
+async function judgeAuto(engine,root,input,prove,publication,onPublished,onAuthorized) {
     const {receipt,verdict,memoryId}=input??{};
     if(typeof receipt!=='string'||!['stored','dropped'].includes(verdict)) throw Error('invalid judge');
     if(!validDecision(input,receipt)) throw Error('invalid judge.memoryId for '+verdict);
     const reviewed=join(root,'reviewed');
-    if(!(await receiptFiles(reviewed)).includes(receipt) || !await autoCandidate(reviewed,receipt)) throw Error('invalid judge.receipt');
+    const cached=(await receiptFiles(reviewed)).includes(receipt) && await autoCandidate(reviewed,receipt);
+    if(!cached) throw Error('invalid judge.receipt');
     const dir=join(root,'judged');await fs.mkdir(dir,{recursive:true});
     const file=join(dir,receipt), valid=r=>validDecision(r,receipt);
+    if(!await prove(cached)) throw Error('invalid judge.receipt');
+    onAuthorized(cached);
     if(await receiptState(file,valid)==='valid') return {receipt,alreadyJudged:true};
     if(verdict==='stored' && !/^mem_[a-zA-Z0-9_-]+$/.test(memoryId)) throw Error('invalid judge.memoryId: record does not exist');
     // 2026-11-25 克：engine.store.findRecord 只查本地 shard，shared 层记录必然查不到，
@@ -118,15 +124,25 @@ async function judgeAuto(engine,root,input) {
         if(!shared) throw Error('invalid judge.memoryId: record does not exist');
     }
     const decision={receipt,verdict,...(verdict==='stored'?{memoryId}:{})};
-    await publishReceipt(file,decision,valid);
-    return {...decision,alreadyJudged:false};
+    const status=await publishReceipt(file,{...decision,publication},valid,()=>prove(cached),()=>onPublished(file,cached));
+    if(status==='denied') throw Error('invalid judge.receipt');
+    return status==='valid' ? {receipt,alreadyJudged:true} : {...decision,alreadyJudged:false};
 }
 
 // Legacy scope=all/user scans all archives; project restricts messages to this project tree.
-export async function dream(engine, options = {}, onlySession, window) {
+export async function dream(engine, options = {}, onlySession, window, blocked = () => false) {
+    async function allowed(session) {
+        if (!validCoordinate({session,seq:0}) || blocked(session)) return false;
+        try {
+            const owners = await rawOwners(session,true);
+            return !blocked(session) && owners.length < 2 && !owners.some(o => o.sensitive || o.problem ||
+                ((engine.config.sharedDir || scope === 'project') && o.project !== engine.project.id) ||
+                o.manifest?.header?.parentSession || o.manifest?.header?.delegationDepth > 0 || o.manifest?.header?.origin === 'subagent');
+        } catch { return false; }
+    }
     if(engine.config?.readOnly) throw Error('read-only');
-    if(options.aliasReview!==undefined)return engine.pendingAliases(options.aliasReview);
-    if (options.hotReview!==undefined) return engine.reviewHot(options.hotReview);
+    if(options.aliasReview!==undefined)return redactFields(await engine.pendingAliases(options.aliasReview));
+    if (options.hotReview!==undefined) return redactFields(await engine.reviewHot(options.hotReview));
     const { hours = 72, limit = 40, scope = 'all' } = options;
     const threshold = engine.config.governance?.dreamThreshold ?? 0.4;
     if (!Number.isFinite(hours) || hours <= 0 || !Number.isSafeInteger(limit) || limit < 1 || !['user','project','all'].includes(scope)) throw new Error('invalid hours, limit or scope');
@@ -136,60 +152,132 @@ export async function dream(engine, options = {}, onlySession, window) {
     if (Object.hasOwn(options, 'includeAuto') && typeof options.includeAuto !== 'boolean')
         throw new Error('invalid includeAuto: expected boolean');
     const root = join(engine.store.home, 'dream');
-    if (Object.hasOwn(options, 'judge')) return engine.store.exclusive(()=>judgeAuto(engine,root,options.judge));
     const since = window?.start ?? Date.now() - hours * 3600000, mems = [];
     for (const shard of await engine.store.listShards()) {
-        if (scope === 'user' && shard.scope !== 'user') continue;
-        if (scope === 'project' && shard.project !== engine.project.id) continue;
+        const outOfScope = (scope === 'user' && shard.scope !== 'user') || (scope === 'project' && shard.project !== engine.project.id);
+        if (outOfScope) continue;
         for (const m of (await engine.store.readShard(shard)).records) {
-            if (m.status !== 'active') continue;
+            if (m.sensitive || m.status !== 'active') continue;
             const toks = tokenize([m.title, m.description, ...(m.aliases || []), m.content.slice(0,2000)].join(' '));
             mems.push({ id: m.id, title: m.title, toks });
         }
     }
-    const seen = new Map(), skipped = [];
-    for (const [session, files] of await archives(onlySession, since)) {
-        let archive;
-        try { archive = await readArchive(files, session); }
-        catch (err) { skipped.push({ session, error: err.message }); continue; }
-        if (!archive.header || archive.header.origin === 'subagent') continue;
-        if (engine.config.sharedDir && !engine.ownsWorkspace(archive.header.cwd)) continue;
-        if (scope === 'project') {
-            if (!archive.header.cwd) continue;
-            const rel = relative(engine.project.root, archive.header.cwd);
-            if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) continue;
-        }
-        for (const e of archive.events) {
-            if (e.type !== 'user/message' || e.source !== 'user' || !(e.time >= since && e.time < (window?.end ?? Infinity))) continue;
-            const body = e.text.replace(/\s+/g, ' ').trim();
-            if (body.includes('这是来自会话') || body.includes('任务 ID：')) continue;
-            for (const s of sentences(body)) {
-                const c = candidate(s, mems, threshold) ?? (window && explicitAlias(s) ? {sentence:s,score:3,signals:['别名'],bestMemory:{id:null,title:null,overlap:0}} : null);
-                if (!c) continue;
-                const key = s.slice(0,24), prev = seen.get(key);
-                if (!prev || c.score > prev.score || (c.score === prev.score && e.time < prev.time))
-                    seen.set(key, { ...c, session, seq: e.seq, time: e.time });
+    // All consumers, including old pending receipts, prove against the same source.
+    const hash = s => createHash('sha256').update(s).digest('hex');
+    async function authorized(session, files, skipped) {
+        if ((onlySession && session !== onlySession) || !await allowed(session)) return null;
+        try {
+            files ??= (await archives(session)).get(session);
+            if (!files) return null;
+            const archive = await readArchive(files,session,false,undefined,true);
+            const h = archive.header;
+            if (h?.id !== session || h.sensitive || h.parentSession || h.delegationDepth > 0 || h.origin === 'subagent') return null;
+            if ((engine.config.sharedDir || scope === 'project') && h.projectId != null && h.projectId !== engine.project.id) return null;
+            if (engine.config.sharedDir && !engine.ownsWorkspace(h.cwd)) return null;
+            if (scope === 'project') {
+                if (!h.cwd) return null;
+                const rel = relative(engine.project.root,h.cwd);
+                if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) return null;
             }
+            return await allowed(session) ? archive.events : null;
+        } catch { skipped?.push({session,error:'archive-unreadable'}); return null; }
+    }
+    function* rows(session,e,fresh,aliases) {
+        if(e.type !== 'user/message' || e.source !== 'user' || !Number.isFinite(e.time) ||
+            (fresh && !(e.time >= since && e.time < (window?.end ?? Infinity)))) return;
+        const body=redactRawText(e.text).replace(/\s+/g,' ').trim();
+        if(body.includes('这是来自会话') || body.includes('任务 ID：')) return;
+        for(const s of sentences(body)) {
+            const c=candidate(s,mems,fresh ? threshold : Infinity) ?? (aliases && explicitAlias(s) ? {sentence:s,score:3,signals:['别名'],bestMemory:{id:null,title:null,overlap:0}} : null);
+            if(c) yield {...c,session,seq:e.seq,time:e.time};
         }
     }
-    // An exclusive file per 24-character key also dedupes concurrent processes.
-    // Auto deliveries are themselves journal entries (no mark-before-deliver gap).
-    const dir = join(root, 'reviewed');
-    await fs.mkdir(dir, { recursive: true });
-    const candidates = [], recovered = [];
-    for (const c of [...seen.values()].sort((a,b) => b.score-a.score || a.time-b.time)) {
-        const hash = createHash('sha256').update(c.sentence.slice(0,24)).digest('hex');
-        const { score, ...row } = c;
-        const receipt = onlySession || window ? redactFields({ kind:'auto-dream', candidate:row }) : {kind:'presented'};
-        const prior=await engine.store.exclusive(()=>publishReceipt(join(dir,hash+'.json'),receipt,validReviewed));
-        if(prior==='valid') continue;
-        if(prior==='corrupt') recovered.push('reviewed/'+hash+'.json');
-        candidates.push(row);
-        if (candidates.length >= limit) break;
+    async function prove(ref,fresh=false) {
+        if(!validCoordinate(ref) || !Number.isFinite(ref.time)) return null;
+        const events=await authorized(ref.session);
+        const e=events?.find(e=>e.seq===ref.seq && e.time===ref.time);
+        if(!e) return null;
+        for(const {score,...row} of rows(ref.session,e,fresh,!fresh || !!window)) {
+            const matches=ref.sentenceHash!==undefined ? hash(row.sentence)===ref.sentenceHash
+                : typeof ref.sentence==='string' && row.sentence===redactRawText(ref.sentence);
+            const receiptOK=ref.receipt===undefined || [row.sentence,ref.sentence].some(s=>typeof s==='string' && hash(s.slice(0,24))+'.json'===ref.receipt);
+            if(matches && receiptOK && !blocked(ref.session)) return row;
+        }
+        return null;
     }
-    const extra=options.includeAuto ? await engine.store.exclusive(()=>pendingAuto(root)) : {};
-    const corrupt=[...new Set([...recovered,...(extra.corrupt??[])])];
+    if (Object.hasOwn(options,'judge')) {
+        const publication=randomUUID();
+        let written;
+        const remember=(file,ref)=>{written={file,ref};};
+        const revoke=()=>engine.store.exclusive(async()=>{
+            const {file}=written;
+            if(await receiptState(file,r=>r?.publication===publication)==='valid') await fs.unlink(file);
+        });
+        let result, justified, ref;
+        try {
+            result=await engine.store.exclusive(()=>judgeAuto(engine,root,options.judge,prove,publication,remember,r=>{ref=r;}));
+            justified=!!ref && !!await prove(ref);
+        } finally {
+            if(written && (!justified || blocked(written.ref.session))) { justified=false; await revoke(); }
+        }
+        if(!justified || blocked(ref.session)) throw Error('invalid judge.receipt');
+        return result;
+    }
+    const seen=new Map(), skipped=[];
+    for(const [session,files] of await archives(onlySession,since)) {
+        for(const e of await authorized(session,files,skipped) ?? []) for(const c of rows(session,e,true,!!window)) {
+            const key=c.sentence.slice(0,24), prev=seen.get(key);
+            if(!prev || c.score>prev.score || (c.score===prev.score && c.time<prev.time)) seen.set(key,c);
+        }
+    }
     const hotReview = await engine.reviewHot();
     const pendingAliases = await engine.pendingAliases({hours});
-    return {candidates, skipped, hotReview, pendingAliases, ...extra, ...(corrupt.length?{corrupt}:{})};
+    const dir=join(root,'reviewed');
+    await fs.mkdir(dir,{recursive:true});
+    const created=[], publication=randomUUID();
+    const out=await engine.store.exclusive(async()=>{
+        const recovered=[];
+        for(const c of [...seen.values()].sort((a,b)=>b.score-a.score || a.time-b.time)) {
+            const row=await prove(c,true);
+            if(!row) continue;
+            const name=hash(row.sentence.slice(0,24))+'.json';
+            const ref={session:row.session,seq:row.seq,time:row.time,sentenceHash:hash(row.sentence)};
+            // Persist no sentence, title or model-supplied fields. Recheck after lock acquisition.
+            const receipt=onlySession || window ? {kind:'auto-dream',candidate:ref,publication} : {kind:'presented',publication};
+            const prior=await publishReceipt(join(dir,name),receipt,validReviewed,()=>prove(ref,true));
+            if(prior==='valid' || prior==='denied') continue;
+            if(prior==='corrupt') recovered.push('reviewed/'+name);
+            created.push({ref,name});
+            if(created.length>=limit) break;
+        }
+        const extra=options.includeAuto ? await pendingAuto(root) : {};
+        const corrupt=[...new Set([...recovered,...(extra.corrupt??[])])];
+        return {skipped,hotReview,pendingAliases,...extra,...(corrupt.length?{corrupt}:{})};
+    });
+    const auto=[];
+    for(const ref of out.autoCandidates ?? []) {
+        const row=await prove(ref);
+        if(row) auto.push({...row,receipt:ref.receipt});
+    }
+    // Recheck after the home lock is released as the host can revoke during its I/O.
+    // Compare the publication id before undoing our own write; never delete a prior/replaced receipt.
+    const candidates=[], denied=new Set();
+    for(const {ref,name} of created) {
+        const row=await prove(ref,true);
+        if(row) candidates.push(row); else denied.add(name);
+    }
+    for (;;) {
+        for(const {ref,name} of created) if(blocked(ref.session)) denied.add(name);
+        const undo=created.filter(entry=>denied.has(entry.name) && !entry.undone);
+        if(!undo.length) break;
+        await engine.store.exclusive(async()=>{
+            for(const entry of undo) {
+                const file=join(dir,entry.name);
+                if(await receiptState(file,r=>r?.publication===publication)==='valid') await fs.unlink(file);
+                entry.undone=true;
+            }
+        });
+    }
+    if(out.autoCandidates) out.autoCandidates=auto.filter(r=>!denied.has(r.receipt) && !blocked(r.session));
+    return redactFields({...out,candidates:candidates.filter(r=>!denied.has(hash(r.sentence.slice(0,24))+'.json') && !blocked(r.session))});
 }

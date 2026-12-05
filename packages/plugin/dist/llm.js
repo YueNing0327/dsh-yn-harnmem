@@ -374,10 +374,10 @@ export function createLlm(ctx, agent, log, extractLlm) {
             // A provider code wins over the message heuristic: an adapter may
             // report NO_ADAPTER with wording this regex would miss (or vice versa).
             const providerCode = typeof err?.code === "string" ? err.code : null;
-            if (providerCode === "UNKNOWN_PROVIDER" || providerCode === "NO_ADAPTER" || /NO_ADAPTER|no adapter registered|unknown provider/i.test(message)) {
+            if (providerCode === "UNKNOWN_PROVIDER" || providerCode === "NO_ADAPTER" || (!providerCode && /NO_ADAPTER|no adapter registered|unknown provider/i.test(message))) {
                 const unknown = new Error(`unknown provider for ${route.label}: ${message}`);
                 unknown.code = "UNKNOWN_PROVIDER";
-                log.warn("llm.unknownProvider", { label: route.label, ...measured, reason: message, adapterCode: providerCode });
+                if (!req.isEnding?.()) log.warn("llm.unknownProvider", { label: route.label, ...measured, reason: message, adapterCode: providerCode });
                 throw unknown;
             }
             const timedOut = /timed out after/i.test(message);

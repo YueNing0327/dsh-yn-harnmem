@@ -20,6 +20,24 @@ import { cacheFiles, objectFile, readObject, readSnapshot } from './migration-st
 import { exclusive } from './home-lock.js';
 import {redactFields} from './record-policy.js';
 import { sha256Hex } from './util.js';
+import { appendAuditLine, holdsAuditTransaction, queueAudit } from './generation.js';
+
+async function auditSeparator(file) {
+    let handle;
+    try { handle = await fs.open(file, 'r'); }
+    catch (error) {
+        if (error.code === 'ENOENT') return '';
+        throw error;
+    }
+    try {
+        const { size } = await handle.stat();
+        if (!size) return '\n'; // Preserve the old prefix for an existing empty file.
+        const last = Buffer.alloc(1);
+        await handle.read(last, 0, 1, size - 1);
+        return last[0] === 10 ? '' : '\n';
+    } finally { await handle.close(); }
+}
+
 export class Store {
     home;
     exclusive(fn) { return this.readOnly ? fn() : exclusive(this, fn); }
@@ -303,21 +321,21 @@ export class Store {
     }
     async audit(entry) {
         if(this.readOnly) throw Error('HarnMem is read-only');
+        if (holdsAuditTransaction(this)) return this._audit(entry);
         return this.exclusive(() => this._audit(entry));
     }
     async _audit(entry) {
         if(this.readOnly) throw Error('HarnMem is read-only');
         entry = redactFields(entry);
-        const seq = await this.getSeq();
-        const line = JSON.stringify({ ...entry, seq });
-        await ensureDir(this.stateDir);
-        const file = this.path("state", "audit.jsonl");
-        if (!(await pathExists(file))) {
-            await atomicWriteFile(file, `${line}\n`);
-            return;
-        }
-        const current = await fs.readFile(file, "utf8");
-        await atomicWriteFile(file, `${current.replace(/\n+$/, "")}\n${line}\n`);
+        const file = this.path('state', 'audit.jsonl');
+        return queueAudit(this, async () => {
+            await ensureDir(this.stateDir);
+            const seq = await this.getSeq();
+            const line = JSON.stringify({ ...entry, seq });
+            const separator = await auditSeparator(file);
+            const data = Buffer.from(`${separator}${line}\n`, 'utf8');
+            await appendAuditLine(file, data);
+        });
     }
     async getCursor(key) {
         const cursors = await readJson(this.path("state", "cursors.json"), {});

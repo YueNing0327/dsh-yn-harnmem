@@ -6,6 +6,7 @@
 import { resolveHome } from '@harnmem/core';
 import Schema from "@deepseek-ai/schemastery";
 import { DEFAULT_EVIDENCE_POLICY } from './archive.js';
+import { RAW_FALLBACK_DEFAULTS } from './search-fallback.js';
 export const AUTO_TYPES = ['feedback','pitfall','preference','alias'];
 export function scheduleConfig(raw = {}) {
     const {maintenanceCheck=true,dreamSchedule=true,dreamTime='23:00',dreamAutoTypes=AUTO_TYPES,dreamReviewTerms=[]} = raw;
@@ -16,6 +17,7 @@ export function scheduleConfig(raw = {}) {
     return {maintenanceCheck,dreamSchedule,dreamTime,dreamAutoTypes:[...dreamAutoTypes],dreamReviewTerms:[...dreamReviewTerms]};
 }
 export const DEFAULT_SETTINGS = {
+    ...RAW_FALLBACK_DEFAULTS,
     ...DEFAULT_EVIDENCE_POLICY,
     homeLayout:"per-workspace",
     ruleTrigger: false,
@@ -29,6 +31,10 @@ export const DEFAULT_SETTINGS = {
     mainAbstain: true,
     maxPinnedRule: 10,
     maxPinnedProfile: 8,
+    extractEveryTurns: 3,
+    compressWaitMs: 10000,
+    calendarMaxWindows: 4,
+    calendarBudgetMs: 30000,
     autoExtract: true,
     projectScope: true,
     // Session-end extraction is an auxiliary LLM call racing host teardown. A
@@ -194,8 +200,16 @@ export function resolveSettings(raw, env = process.env) {
         hotEntries: toInt(input["hotEntries"], DEFAULT_SETTINGS.hotEntries, 4, 200),
         searchContentBudget: toInt(input["searchContentBudget"], DEFAULT_SETTINGS.searchContentBudget, 0, 1_000_000),
         searchFirstContentLimit: toInt(input["searchFirstContentLimit"], DEFAULT_SETTINGS.searchFirstContentLimit, 0, 1_000_000),
+        rawFallbackMinNotes: toInt(input.rawFallbackMinNotes, DEFAULT_SETTINGS.rawFallbackMinNotes, 0, 50),
+        rawFallbackMinScore: typeof input.rawFallbackMinScore === 'number' && Number.isFinite(input.rawFallbackMinScore)
+            ? Math.max(0, input.rawFallbackMinScore) : DEFAULT_SETTINGS.rawFallbackMinScore,
+        rawFallbackMaxPercent: toInt(input.rawFallbackMaxPercent, DEFAULT_SETTINGS.rawFallbackMaxPercent, 0, 49),
         searchFold: toBool(input["searchFold"], DEFAULT_SETTINGS.searchFold),
         mainAbstain: toBool(input["mainAbstain"], DEFAULT_SETTINGS.mainAbstain),
+        extractEveryTurns: toInt(input.extractEveryTurns, DEFAULT_SETTINGS.extractEveryTurns, 1, 100),
+        compressWaitMs: toInt(input.compressWaitMs, DEFAULT_SETTINGS.compressWaitMs, 1, 60000),
+        calendarMaxWindows: toInt(input.calendarMaxWindows, DEFAULT_SETTINGS.calendarMaxWindows, 1, 100),
+        calendarBudgetMs: toInt(input.calendarBudgetMs, DEFAULT_SETTINGS.calendarBudgetMs, 1, 300000),
         autoExtract: toBool(input["autoExtract"], DEFAULT_SETTINGS.autoExtract),
         projectScope: toBool(input["projectScope"], DEFAULT_SETTINGS.projectScope),
         llmTimeoutMs: toInt(input["llmTimeoutMs"], DEFAULT_SETTINGS.llmTimeoutMs, 1000, 120_000),
@@ -242,10 +256,19 @@ export const Config = Schema.object({
     maxPinnedProfile: Schema.number().min(1).max(50).step(1).description('画像池置顶名额（默认 8）'),
     maxPinned: Schema.number().min(1).step(1),
     hotEntries: Schema.number().default(DEFAULT_SETTINGS.hotEntries),
+    rawFallbackMinNotes: Schema.number().min(0).max(50).default(DEFAULT_SETTINGS.rawFallbackMinNotes)
+        .description('入箱笔记条数门槛（默认 1，0 关闭回退）'),
+    rawFallbackMinScore: Schema.number().min(0).default(DEFAULT_SETTINGS.rawFallbackMinScore)
+        .description('计为合格笔记的最低分（默认 0，不设分数门槛）'),
+    rawFallbackMaxPercent: Schema.number().min(0).max(49).default(DEFAULT_SETTINGS.rawFallbackMaxPercent),
     searchContentBudget: Schema.number().min(0).max(1_000_000).step(1).default(DEFAULT_SETTINGS.searchContentBudget),
     searchFirstContentLimit: Schema.number().min(0).max(1_000_000).step(1).default(DEFAULT_SETTINGS.searchFirstContentLimit),
     searchFold: Schema.boolean().default(DEFAULT_SETTINGS.searchFold),
     mainAbstain: Schema.boolean().default(DEFAULT_SETTINGS.mainAbstain).description("在默认笔记工具中仅对可能缺证的查询核实原文；关闭则保留旧搜索。"),
+    extractEveryTurns: Schema.number().min(1).max(100).step(1).default(DEFAULT_SETTINGS.extractEveryTurns),
+    compressWaitMs: Schema.number().min(1).max(60000).step(1).default(DEFAULT_SETTINGS.compressWaitMs),
+    calendarMaxWindows: Schema.number().min(1).max(100).step(1).default(DEFAULT_SETTINGS.calendarMaxWindows),
+    calendarBudgetMs: Schema.number().min(1).max(300000).step(1).default(DEFAULT_SETTINGS.calendarBudgetMs),
     autoExtract: Schema.boolean().default(DEFAULT_SETTINGS.autoExtract),
     projectScope: Schema.boolean().default(DEFAULT_SETTINGS.projectScope),
     llmTimeoutMs: Schema.number().default(DEFAULT_SETTINGS.llmTimeoutMs),

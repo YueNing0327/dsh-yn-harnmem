@@ -345,10 +345,11 @@ export function registerPanelApi(options) {
                     const dir = join(core.resolveHome(settings.home), "shared");
                     const reader = await openInspector(core, dir, dir);
                     const memory = await reader.read({ id, history, shard: "shared" });
-                    if (memory?.scope === "shared") return memory;
+                    if (memory?.scope === "shared") return memory.sensitive === true ? null : memory;
                     throw new BadRequest("workspace cwd is required");
                 }
-                return (await inspector(url)).read({ id, history, shard });
+                const memory = await (await inspector(url)).read({ id, history, shard });
+                return memory?.sensitive === true ? null : memory;
             }, log),
         },
         {

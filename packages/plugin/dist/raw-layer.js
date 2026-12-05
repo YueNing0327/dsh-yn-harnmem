@@ -56,10 +56,15 @@ function fail(code, message, extra) {
 }
 
 /** Decompress a log made of concatenated zstd frames (any frame count, any size). */
-export function decodeFrames(buffer) {
+export function decodeFrames(buffer, budget) {
   const frames = [];
   for (let pos = 0; pos < buffer.length;) {
-    const { buffer: bytes, engine } = zstdDecompressSync(buffer.subarray(pos), { info: true });
+    const decode = budget?.decodeOptions();
+    let frame;
+    try { frame = zstdDecompressSync(buffer.subarray(pos), {info:true, ...decode}); }
+    catch (error) { budget?.failedDecode(); throw error; }
+    const {buffer:bytes, engine} = frame;
+    budget?.decoded(bytes.length);
     if (!engine.bytesWritten) throw Error('invalid zstd frame');
     frames.push(bytes);
     pos += engine.bytesWritten;
@@ -67,8 +72,8 @@ export function decodeFrames(buffer) {
   return frames;
 }
 
-export function parseRecords(buffer) {
-  return decodeFrames(buffer).flatMap(frame =>
+export function parseRecords(buffer, budget) {
+  return decodeFrames(buffer, budget).flatMap(frame =>
     frame.toString('utf8').split('\n').filter(Boolean).map(row => JSON.parse(row)));
 }
 
@@ -405,9 +410,9 @@ export async function readLegacySession({ root, project, sessionId }) {
   return readLegacy(dir, manifest);
 }
 
-async function readLegacy(dir, manifest, read = readFile) {
+async function readLegacy(dir, manifest, read = readFile, budget) {
   const dictionary = JSON.parse(await optional(read(join(dir, 'dictionary.json'), 'utf8'), '{}'));
-  const rows = parseRecords(await read(join(dir, 'events.jsonl.zst')));
+  const rows = parseRecords(await read(join(dir, 'events.jsonl.zst')), budget);
   for (const row of rows) {
     if (/^(system\/prompt|tools?\/register)$/.test(row.type) && row.data && Object.hasOwn(row.data, LEGACY_DICTIONARY)) {
       const hash = row.data[LEGACY_DICTIONARY];
@@ -450,9 +455,9 @@ async function readLegacy(dir, manifest, read = readFile) {
 // Search projects two event types. Inline v3 messages are already plain JSON. Only
 // storage markers (or Unicode escapes which can spell a marker) need restoration.
 // Resolve referenced message payloads with the same integrity checks as full reads.
-async function readMessages(root, project, dir, buffer, read) {
+async function readMessages(root, project, dir, buffer, read, budget) {
   const events = [], encoded = [], positions = [];
-  for (const frame of decodeFrames(buffer)) {
+  for (const frame of decodeFrames(buffer, budget)) {
     for (const line of frame.toString('utf8').split('\n')) {
       if (!line) continue;
       const row = JSON.parse(line);
@@ -471,11 +476,11 @@ async function readMessages(root, project, dir, buffer, read) {
   return events;
 }
 
-export async function readSession({ root, project, sessionId, read = readFile, messagesOnly = false, readOnly = false }) {
+export async function readSession({ root, project, sessionId, read = readFile, messagesOnly = false, readOnly = false, budget }) {
   if (!readOnly) await ensureRawReady(root);
   const dir = sessionDir(root, project, sessionId);
   const manifest = JSON.parse(await read(join(dir, 'manifest.json'), 'utf8'));
-  if (manifest.schema === LEGACY_SCHEMA) return readLegacy(dir, manifest, read);
+  if (manifest.schema === LEGACY_SCHEMA) return readLegacy(dir, manifest, read, budget);
   if (manifest.schema !== SCHEMA) {
     throw incompatible(manifest.schema);
   }
@@ -484,7 +489,7 @@ export async function readSession({ root, project, sessionId, read = readFile, m
     const committedBytes = manifest.eventBytes;
     if (!Number.isSafeInteger(committedBytes) || committedBytes < 0 || committedBytes > buffer.length) throw fail('RAW_MANIFEST_WATERMARK', 'invalid eventBytes watermark');
     buffer = buffer.subarray(0, committedBytes);
-    const events = (await readMessages(root, project, dir, buffer, read))
+    const events = (await readMessages(root, project, dir, buffer, read, budget))
       .filter(event => Number.isSafeInteger(event.seq) && event.seq <= manifest.lastSeq);
     return { manifest, header: manifest.header, events, schema: manifest.schema, legacy: false };
   }
@@ -615,8 +620,12 @@ export async function restoreSession({ root, project, sessionId, toDir }) {
 
 /* ---------------------------------------------------------------- queries */
 
-export async function locateEvidence({ root, project, sessionId, seq }) {
-  return (await readSession({ root, project, sessionId })).events.find(event => event.seq === seq) ?? null;
+export async function locateEvidence({ root, project, sessionId, seq, noteArchives, budget }) {
+  if (!noteArchives) return (await readSession({ root, project, sessionId })).events.find(e => e.seq === seq) ?? null;
+  const key = JSON.stringify([project, sessionId]);
+  if (!noteArchives.has(key)) noteArchives.set(key, readSession({ root, project, sessionId, messagesOnly: true, readOnly: true, read:budget?.read, budget })
+    .then(({events}) => new Map(events.map(e => [e.seq, e]))));
+  return (await noteArchives.get(key)).get(seq) ?? null;
 }
 
 export async function verifyArchive({ root, project, sessionId }) {

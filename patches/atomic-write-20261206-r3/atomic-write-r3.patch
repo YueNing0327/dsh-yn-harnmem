@@ -1,0 +1,542 @@
+diff --git a/prereq/core/dist/generation.js b/edited/core/dist/generation.js
+index 24c5b36..daa92fe 100644
+--- a/prereq/core/dist/generation.js
++++ b/edited/core/dist/generation.js
+@@ -1,12 +1,68 @@
+-import { promises as fs } from 'node:fs';
++import { promises as fs, realpathSync } from 'node:fs';
+ import path from 'node:path';
+ import { createHash } from 'node:crypto';
+ import { AsyncLocalStorage } from 'node:async_hooks';
+ import { exclusive } from './home-lock.js';
+-import { atomicWriteFile } from './util.js';
++import { atomicReplaceFile, atomicWriteFile, retryFileOperation } from './util.js';
+ import { serializeRecord } from './frontmatter.js';
+ const journal = s=>s.path('state','maintenance.undo.json');
+ const sha = data=>createHash('sha256').update(data).digest('hex');
++
++// Avoid reading the full history on every lock acquisition when the file is clean.
++async function readUnterminatedAudit(file) {
++    let handle;
++    try { handle = await fs.open(file, 'r'); }
++    catch (error) { if (error.code === 'ENOENT') return null; throw error; }
++    try {
++        const { size } = await handle.stat();
++        if (!size) return null;
++        const last = Buffer.alloc(1);
++        await handle.read(last, 0, 1, size - 1);
++        return last[0] === 10 ? null : await handle.readFile();
++    } finally { await handle.close(); }
++}
++
++async function availableArchive(stateDir, ts) {
++    for (let stamp = ts; ; stamp++) {
++        const name = 'audit.recovered-' + stamp + '.bad';
++        try { await fs.lstat(path.join(stateDir, name)); }
++        catch (error) { if (error.code === 'ENOENT') return name; throw error; }
++    }
++}
++
++// The caller owns the home lock. Only bytes after the final LF are candidates for recovery.
++export async function recoverAuditTail(home) {
++    const stateDir = path.join(home, 'state');
++    const file = path.join(stateDir, 'audit.jsonl');
++    const raw = await readUnterminatedAudit(file);
++    if (!raw?.length) return;
++    const end = raw.lastIndexOf(10) + 1;
++    if (end === raw.length) return;
++    const tail = raw.subarray(end);
++    try {
++        JSON.parse(tail.toString('utf8'));
++    } catch (error) {
++        if (!(error instanceof SyntaxError)) throw error;
++        const ts = Date.now();
++        const archive = await availableArchive(stateDir, ts);
++        const detail = { ts, kind: 'recovery_gap', archive, bytes: tail.length };
++        await atomicReplaceFile(path.join(stateDir, archive), tail, true);
++        await retryFileOperation(file, 'truncate', () => fs.truncate(file, end));
++        await atomicReplaceFile(path.join(stateDir, 'audit.recovery.json'), JSON.stringify(detail) + '\n', true);
++        await appendAuditLine(file, Buffer.from(JSON.stringify({ ...detail, seq: 0 }) + '\n'));
++        return;
++    }
++    await appendAuditLine(file, Buffer.from('\n'));
++}
++
++export async function appendAuditLine(file, data) {
++    // Retry opening only. A failed append may already have written a prefix.
++    const handle = await retryFileOperation(file, 'open', () => fs.open(file, 'a'));
++    try {
++        await handle.appendFile(data);
++    } finally { await handle.close(); }
++}
++
+ async function bytes(file) {try{return await fs.readFile(file);}catch(e){if(e.code==='ENOENT')return null;throw e;}}
+ function checked(store, rel) {
+     if (/^@shared\/[A-Za-z0-9_-]{1,80}\.md$/.test(rel) && path.basename(path.dirname(store.home))==='ws') return path.join(path.dirname(path.dirname(store.home)),'shared',rel.slice(8));
+@@ -15,6 +71,69 @@ function checked(store, rel) {
+ }
+ 
+ const intents = new AsyncLocalStorage();
++const auditTails = new Map();
++const auditTransactions = new Map();
++const auditKey = store => {
++    const home = realpathSync.native(store.home);
++    return process.platform === 'win32' ? home.toLowerCase() : home;
++};
++
++// The home lock is reentrant. Keep independent appends outside the lifetime of
++// any transaction on the same home, including its rollback.
++async function withAuditTransaction(store, state, dynamic, work) {
++    const key = auditKey(store);
++    if (intents.getStore()?.key === key) throw Error('nested generation transaction');
++    while (auditTransactions.has(key)) await auditTransactions.get(key);
++    let complete;
++    const done = new Promise(resolve => { complete = resolve; });
++    auditTransactions.set(key, done);
++    const tx = { store, state, key, dynamic, active: true, accepting: true };
++    try {
++        await auditTails.get(key)?.catch(() => {});
++        await recoverLocked(store);
++        return await work(tx);
++    } finally {
++        tx.active = false;
++        auditTransactions.delete(key);
++        complete();
++    }
++}
++
++// The public Store.audit path can enter synchronously while a generation holds the home lock.
++export function holdsAuditTransaction(store) {
++    const tx = intents.getStore();
++    return !!tx && tx.key === auditKey(store);
++}
++
++export async function queueAudit(store, action) {
++    const key = auditKey(store);
++    const tx = intents.getStore();
++    if (tx && tx.key !== key) throw Error('generation audit targets a different home');
++    if (tx && !tx.accepting) throw Error('generation transaction has ended');
++    while (!tx && auditTransactions.has(key)) await auditTransactions.get(key);
++    const append = (auditTails.get(key)?.catch(() => {}) ?? Promise.resolve()).then(async () => {
++        if (tx && !tx.active) throw Error('generation transaction has ended');
++        if (!tx) await recoverLocked(store);
++        if (tx?.auditFailure) throw tx.auditFailure;
++        try { return await action(); }
++        catch (error) {
++            if (tx) tx.auditFailure = error;
++            throw error;
++        }
++    });
++    auditTails.set(key, append);
++    if (tx) tx.auditTail = append;
++    try { return await append; }
++    finally { if (auditTails.get(key) === append) auditTails.delete(key); }
++}
++
++async function drainAudit(tx, error) {
++    tx.accepting = false;
++    if (error) tx.auditFailure ??= error;
++    await tx.auditTail?.catch(() => {});
++    tx.active = false;
++    if (!error && tx.auditFailure) throw tx.auditFailure;
++}
+ const digest = data => data === null ? null : sha(data);
+ const conflict = rel => Object.assign(Error('conflict: '+rel), {code:'ECONFLICT'});
+ export function ownsGeneration(store) { return intents.getStore()?.store === store; }
+@@ -24,26 +143,29 @@ async function saveJournal(store, state) {
+     await fs.writeFile(file+'.prepare',JSON.stringify({version:2, digest:sha(body), body}),{flush:true});
+     await fs.rename(file+'.prepare',file);
+ }
+-// Persist an after-image fingerprint before the corresponding atomic rename.
++// Persist an after-image fingerprint before the corresponding write.
+ export async function recordIntent(file, data) {
+     const tx = intents.getStore();
+     if (!tx) return;
++    if (tx.auditFailure) throw tx.auditFailure;
++    if (!tx.active) throw Error('generation transaction has ended');
+     let rel = path.relative(tx.store.home,file).split(path.sep).join('/');
+     if (rel.startsWith('../../shared/')) rel = '@shared/'+rel.slice('../../shared/'.length);
+     let entry = tx.state.entries.find(e => e.rel === rel);
+-    if (!entry && tx.dynamic) {
+-        checked(tx.store, rel);
+-        const prior = await bytes(file);
+-        entry = {rel, before:prior?.toString('base64') ?? null, beforeHash:digest(prior)};
++    if (!entry && !tx.dynamic) throw Error('unplanned generation write: '+rel);
++    if (!entry) checked(tx.store, rel);
++    const prior = await bytes(file);
++    const current = digest(prior);
++    if (!entry) {
++        entry = {rel, before:prior?.toString('base64') ?? null, beforeHash:current};
+         tx.state.entries.push(entry);
+     }
+-    if (!entry) throw Error('unplanned generation write: '+rel);
+-    const current = digest(await bytes(file));
+     if (current !== (entry.after ?? entry.beforeHash)) throw conflict(rel);
+     entry.previousAfter = entry.after;
+     entry.after = sha(data);
+     await saveJournal(tx.store,tx.state);
+ }
++
+ function decodeJournal(raw) {
+     const j = JSON.parse(raw);
+     if (sha(j.body)!==j.digest || ![1,2].includes(j.version)) throw Error('invalid maintenance journal checksum');
+@@ -62,6 +184,8 @@ async function restore(store) {
+         // A v1 journal has no proof of the writer's post-image. Preserve ambiguous files.
+         const [rel, prior] = j.version===1 ? e : [e.rel,e.before];
+         const file = checked(store,rel), before = prior===null ? null : Buffer.from(prior,'base64');
++        // Audit recovery may only touch an unterminated tail, including for old journals.
++        if (rel === 'state/audit.jsonl') continue;
+         const current = digest(await bytes(file));
+         const dir=path.dirname(file), prefix=path.basename(file)+'.'+owner+'.';
+         for(const name of await fs.readdir(dir)) if(name.startsWith(prefix) && /^[0-9a-z]+\.tmp$/.test(name.slice(prefix.length))) await fs.rm(path.join(dir,name));
+@@ -72,12 +196,13 @@ async function restore(store) {
+     }
+     if (preserved.length) {
+         const file=store.path('state','maintenance-recovery.json');
+-        await atomicWriteFile(file,JSON.stringify({journal:j.digest,preserved})+'\n');
++        await atomicReplaceFile(file,JSON.stringify({journal:j.digest,preserved})+'\n');
+     }
+     await fs.unlink(journal(store));
+ }
+ export async function recoverLocked(store) {
+     if (store.readOnly) return;
++    await recoverAuditTail(store.home);
+     const prepare = journal(store) + '.prepare';
+     const raw = await bytes(prepare);
+     if (raw !== null) decodeJournal(raw);
+@@ -88,7 +213,7 @@ async function snapshot(store,shard,expected,records) {
+     for(const row of expected) if(JSON.stringify(await store.readRecord(shard,row.id))!==JSON.stringify(row)) throw conflict(row.id);
+     const files=records.map(r=>store.recordPath(shard,r.id));
+     for(let i=0;i<records.length;i++) if(!expected.some(r=>r.id===records[i].id) && await bytes(files[i])!==null) throw conflict(records[i].id);
+-    const targets=[...files,store.indexFile(shard),store.path('state','seq.json'),store.path('index','.lexical-current.pointer'),store.path('state','audit.jsonl')];
++    const targets=[...files,store.indexFile(shard),store.path('state','seq.json'),store.path('index','.lexical-current.pointer')];
+     const entries=[];
+     for(const file of targets){
+         const rel=path.relative(store.home,file).split(path.sep).join('/');checked(store,rel);
+@@ -103,39 +228,47 @@ async function verify(store,state) {
+ // Under the home lock, journal each destination before the first atomic rename.
+ export async function dreamTransaction(store, work) {
+     if(store.readOnly) throw Error('read-only');
+-    return store.exclusive(async () => {
+-        const state = {owner:process.pid, entries:[]};
++    const state = {owner:process.pid, entries:[]};
++    return store.exclusive(() => withAuditTransaction(store, state, true, async tx => {
+         try {
+             await saveJournal(store,state);
+-            const value = await intents.run({store,state,dynamic:true},work);
++            const value = await intents.run(tx,work);
++            await drainAudit(tx);
+             await fs.unlink(journal(store));
+             return value;
+-        } catch (error) { await restore(store); await fs.rm(journal(store)+'.prepare',{force:true}); throw error; }
+-    });
++        } catch (error) {
++            await drainAudit(tx, error);
++            await recoverLocked(store);
++            throw error;
++        }
++    }));
+ }
+ export async function publish(engine,shard,expected,records,audit) {
+     if(engine.config.readOnly) throw Error('read-only');
+     const {store}=engine;
+     const state=await store.exclusive(()=>snapshot(store,shard,expected,records));
+-    return exclusive(store,async()=>{
++    return exclusive(store, () => withAuditTransaction(store, state, false, async tx => {
+         await verify(store,state);
+         try {
+             await saveJournal(store,state);
+             await verify(store,state);
+-            await intents.run({store,state},async()=>{
++            await intents.run(tx,async()=>{
+                 for(const record of records) await atomicWriteFile(store.recordPath(shard,record.id),serializeRecord(record));
+                 await store.rebuildIndexFile(shard);
+                 await store.bumpSeq(shard.name);
+                 await engine.index.rebuild(shard);
+                 await store.audit(audit);
+             });
++            await drainAudit(tx);
+             await fs.unlink(journal(store));
+         } catch(e) {
+-            if (e.code==='ECONFLICT' && !state.entries.some(row=>row.after)) await fs.rm(journal(store),{force:true});
+-            else await restore(store);
+-            await fs.rm(journal(store)+'.prepare',{force:true});
++            await drainAudit(tx, e);
++            if (e.code==='ECONFLICT' && !state.entries.some(row=>row.after)) {
++                await fs.rm(journal(store),{force:true});
++                await fs.rm(journal(store)+'.prepare',{force:true});
++            } else await recoverLocked(store);
+             engine.index.invalidate();throw e;
+         }
+         engine.index.invalidate();engine.invalidateContext();
+-    });
++    }));
+ }
+diff --git a/prereq/core/dist/store.js b/edited/core/dist/store.js
+index ff629d0..ee9db4f 100644
+--- a/prereq/core/dist/store.js
++++ b/edited/core/dist/store.js
+@@ -20,6 +20,24 @@ import { cacheFiles, objectFile, readObject, readSnapshot } from './migration-st
+ import { exclusive } from './home-lock.js';
+ import {redactFields} from './record-policy.js';
+ import { sha256Hex } from './util.js';
++import { appendAuditLine, holdsAuditTransaction, queueAudit } from './generation.js';
++
++async function auditSeparator(file) {
++    let handle;
++    try { handle = await fs.open(file, 'r'); }
++    catch (error) {
++        if (error.code === 'ENOENT') return '';
++        throw error;
++    }
++    try {
++        const { size } = await handle.stat();
++        if (!size) return '\n'; // Preserve the old prefix for an existing empty file.
++        const last = Buffer.alloc(1);
++        await handle.read(last, 0, 1, size - 1);
++        return last[0] === 10 ? '' : '\n';
++    } finally { await handle.close(); }
++}
++
+ export class Store {
+     home;
+     exclusive(fn) { return this.readOnly ? fn() : exclusive(this, fn); }
+@@ -303,21 +321,21 @@ export class Store {
+     }
+     async audit(entry) {
+         if(this.readOnly) throw Error('HarnMem is read-only');
++        if (holdsAuditTransaction(this)) return this._audit(entry);
+         return this.exclusive(() => this._audit(entry));
+     }
+     async _audit(entry) {
+         if(this.readOnly) throw Error('HarnMem is read-only');
+         entry = redactFields(entry);
+-        const seq = await this.getSeq();
+-        const line = JSON.stringify({ ...entry, seq });
+-        await ensureDir(this.stateDir);
+-        const file = this.path("state", "audit.jsonl");
+-        if (!(await pathExists(file))) {
+-            await atomicWriteFile(file, `${line}\n`);
+-            return;
+-        }
+-        const current = await fs.readFile(file, "utf8");
+-        await atomicWriteFile(file, `${current.replace(/\n+$/, "")}\n${line}\n`);
++        const file = this.path('state', 'audit.jsonl');
++        return queueAudit(this, async () => {
++            await ensureDir(this.stateDir);
++            const seq = await this.getSeq();
++            const line = JSON.stringify({ ...entry, seq });
++            const separator = await auditSeparator(file);
++            const data = Buffer.from(`${separator}${line}\n`, 'utf8');
++            await appendAuditLine(file, data);
++        });
+     }
+     async getCursor(key) {
+         const cursors = await readJson(this.path("state", "cursors.json"), {});
+diff --git a/prereq/core/dist/util.js b/edited/core/dist/util.js
+index d78c6f9..38fbfeb 100644
+--- a/prereq/core/dist/util.js
++++ b/edited/core/dist/util.js
+@@ -130,14 +130,48 @@ export function estimateTokens(text) {
+ export async function ensureDir(dir) {
+     await fs.mkdir(dir, { recursive: true });
+ }
++const retryableFileErrors = new Set(["EPERM", "EBUSY", "EACCES"]);
++const maxFileRetries = 6;
++
++export async function retryFileOperation(file, syscall, operation) {
++    for (let retries = 0; ; retries++) {
++        try {
++            return await operation();
++        } catch (error) {
++            if (!retryableFileErrors.has(error.code)) throw error;
++            if (retries === maxFileRetries) {
++                const { code, errno } = error;
++                throw Object.assign(new Error(
++                    `file ${syscall} for ${JSON.stringify(file)} failed after ${retries} retries (${code}, errno=${errno})`,
++                    { cause: error },
++                ), { code, errno, retries, path: file, syscall });
++            }
++            // Jitter each 10, 20, 40, 80, 160, 320 ms backoff down by up to 20%.
++            await sleep(Math.round(10 * 2 ** retries * (0.8 + Math.random() * 0.2)));
++        }
++    }
++}
++
+ export async function atomicWriteFile(file, data) {
+     await ensureDir(dirname(file));
+     await (await import("./generation.js")).recordIntent(file, data);
+-    const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`;
++    await atomicReplaceFile(file, data);
++}
++
++export async function atomicReplaceFile(file, data, flush = false) {
++    const tmp = `${file}.${process.pid}.${Date.now().toString(36)}${randomBytes(8).toString("hex")}.tmp`;
++    let writingTemp = true;
+     try {
+-        await fs.writeFile(tmp, data, "utf8");
+-        await fs.rename(tmp, file);
+-    } finally { await fs.rm(tmp, {force:true}); }
++        await fs.writeFile(tmp, data, { encoding: "utf8", flag: "wx", flush });
++        writingTemp = false;
++        await retryFileOperation(file, "rename", () => fs.rename(tmp, file));
++    } catch (error) {
++        if (!writingTemp || error.code !== "EEXIST") {
++            try { await fs.rm(tmp, { force: true }); }
++            catch (cleanupError) { error.cleanupError = cleanupError; }
++        }
++        throw error;
++    }
+ }
+ export async function readJson(file, fallback) {
+     try {
+diff --git a/prereq/plugin/dist/dream-mechanical.js b/edited/plugin/dist/dream-mechanical.js
+index 1a90e84..43c0001 100644
+--- a/prereq/plugin/dist/dream-mechanical.js
++++ b/edited/plugin/dist/dream-mechanical.js
+@@ -2,8 +2,8 @@ import path from 'node:path';
+ import {readdir} from 'node:fs/promises';
+ import {bytes,directory,entry,hash,journal,validId} from './dream-mechanical-journal.js';
+ const core = name => import(new URL(name,import.meta.resolve('@harnmem/core')));
+-const [{exclusive},{derived},{indexLine}] = await Promise.all([
+-    core('home-lock.js'),core('dream-mechanical-derived.js'),core('frontmatter.js')]);
++const [{exclusive},{derived},{indexLine},{recoverAuditTail}] = await Promise.all([
++    core('home-lock.js'),core('dream-mechanical-derived.js'),core('frontmatter.js'),core('generation.js')]);
+ // The A rules never come from a mutable file path: the pinned loader hashes the
+ // validator's bytes and executes those same bytes, so an edited rule file fails
+ // closed instead of silently running. See dream-mechanical-rules.js.
+@@ -108,10 +108,11 @@ export function createDreamMechanicalRunner({home,journalDir,scope,project,looku
+         return exclusive({home},async()=>{
+             const wal=journal(domain,target,ctx);await wal.lease();
+             let j=await wal.load();
+-            if(undo && j && j.status!=='undone')await wal.reserve(j,'undoing');
+             for (const name of ['maintenance.undo.json','maintenance.undo.json.prepare']) {
+                 if (await bytes(path.join(home,'state',name))!==null)throw Error('core maintenance recovery required');
+             }
++            await recoverAuditTail(home);
++            if(undo && j && j.status!=='undone')await wal.reserve(j,'undoing');
+             const sources=await inspect();
+             if(j && !undo && j.key!==key)throw Error('runId reused with different items');
+             if(undo && !j)throw Error('unknown runId');
+diff --git a/prereq/plugin/dist/hot-audit.js b/edited/plugin/dist/hot-audit.js
+index 36e1088..026a74f 100644
+--- a/prereq/plugin/dist/hot-audit.js
++++ b/edited/plugin/dist/hot-audit.js
+@@ -61,7 +61,7 @@ export function resetHotAudit() {
+  * holds the thunk). Read-only engines never write; a repeated (kind, dedupeKey)
+  * is collapsed, so a rebuild that returns a byte-identical block stays silent.
+  */
+-export function emitHotAudit(kind, fields, engineRef, dedupeKey) {
++export function emitHotAudit(kind, fields, engineRef, dedupeKey, log, onFailure) {
+     try {
+         if (!HOT_AUDIT_KINDS.includes(kind)) return false;
+         const engine = typeof engineRef === 'function' ? engineRef() : engineRef;
+@@ -72,13 +72,22 @@ export function emitHotAudit(kind, fields, engineRef, dedupeKey) {
+         let seen = lastSignature.get(engine);
+         if (!seen) { seen = new Map(); lastSignature.set(engine, seen); }
+         if (seen.get(kind) === signature) return false;
+-        seen.set(kind, signature);
+         if (pending >= MAX_PENDING) return false;
++        seen.set(kind, signature);
+         const row = { ts, kind, ...fields };
+         pending++;
+         queue = queue
+             .then(() => engine.store.audit(row))
+-            .catch(() => { /* audit is best effort, exactly like core's auditInjection */ })
++            .catch(error => {
++                if (seen.get(kind) === signature) seen.delete(kind);
++                onFailure?.();
++                const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{1,31}$/.test(error.code) ? error.code : 'UNKNOWN';
++                const detail = { kind, code };
++                try {
++                    if (typeof log?.error === 'function') log.error('hotAudit.appendFailed', detail);
++                    else console.error('[dsh-harnmem] hotAudit.appendFailed', detail);
++                } catch { console.error('[dsh-harnmem] hotAudit.appendFailed', detail); }
++            })
+             .finally(() => { pending--; });
+         return true;
+     }
+@@ -198,14 +207,19 @@ function sessionIdOf(payload) {
+ export function installHotAudit(ctx, sessions, log) {
+     if (!ctx || typeof ctx.on !== 'function' || !sessions || typeof sessions.get !== 'function')
+         return () => {};
+-    const written = new WeakMap();
++    const retryDigest = new WeakMap();
+     /** Per-session tally of tool results that arrived already truncated. */
+     const truncations = new Map();
+     const warn = (message, detail) => { try { log?.warn?.(message, detail); } catch { /* logger is optional */ } };
+     const flush = (sessionId, reason) => {
+         try {
+             const state = sessionId ? sessions.get(sessionId) : undefined;
+-            if (!state?.digest) return;
++            const digest = state?.digest;
++            if (!digest) return;
++            const enqueue = row => emitHotAudit('digest_bound', row, () => state.engine ?? null,
++                JSON.stringify(row), log, () => retryDigest.set(digest, row));
++            const retry = retryDigest.get(digest);
++            if (retry && enqueue(retry)) retryDigest.delete(digest);
+             // Per-turn delta when the digest supports it, so a later turn that
+             // truncates nothing is not masked by an earlier turn's counters.
+             const delta = typeof state.digest.takeCounts === 'function' ? state.digest.takeCounts() : null;
+@@ -214,11 +228,7 @@ export function installHotAudit(ctx, sessions, log) {
+                     ? { ...delta, entries: state.digest.size, userMessages: state.digest.userMessages(), reason }
+                     : null)
+                 : digestBoundRow(state.digest, { reason });
+-            if (!row) return;
+-            const signature = JSON.stringify(row);
+-            if (written.get(state.digest) === signature) return;
+-            written.set(state.digest, signature);
+-            emitHotAudit('digest_bound', row, () => state.engine ?? null, signature);
++            if (row) enqueue(row);
+         }
+         catch (err) {
+             warn('hotAudit.flushFailed', { error: err instanceof Error ? err.message : String(err) });
+@@ -261,7 +271,7 @@ export function installHotAudit(ctx, sessions, log) {
+                 flags: tally.flags,
+                 markers: [...tally.markers].sort().join('+') || 'none',
+                 chars: tally.chars,
+-            }, () => state?.engine ?? null, key + '|' + tally.count + '|' + tally.flags + '|' + tally.chars);
++            }, () => state?.engine ?? null, key + '|' + tally.count + '|' + tally.flags + '|' + tally.chars, log);
+         }
+         catch (err) {
+             warn('hotAudit.truncationFailed', { error: err instanceof Error ? err.message : String(err) });
+diff --git a/prereq/plugin/dist/snapshot.js b/edited/plugin/dist/snapshot.js
+index 10af255..32b59eb 100644
+--- a/prereq/plugin/dist/snapshot.js
++++ b/edited/plugin/dist/snapshot.js
+@@ -63,7 +63,7 @@ export class SnapshotManager {
+                 bytes: Buffer.byteLength(block.text ?? "", "utf8"),
+                 tokens: Number.isFinite(block.tokensEstimate) ? block.tokensEstimate : 0,
+                 ids: Array.isArray(block.ids) ? block.ids.length : 0,
+-            }, this.engine, "withheld|" + (this.snap?.sha ?? "block"));
++            }, this.engine, "withheld|" + (this.snap?.sha ?? "block"), this.log);
+             return "";
+         }
+         return block?.text ?? "";
+@@ -97,7 +97,7 @@ export class SnapshotManager {
+             tokens: Number.isFinite(block.tokensEstimate) ? block.tokensEstimate : 0,
+             ids: Array.isArray(block.ids) ? block.ids.length : 0,
+             withheld: this.withheld.has(block) ? 1 : 0,
+-        }, this.engine, snapshot.sha);
++        }, this.engine, snapshot.sha, this.log);
+         return snapshot;
+     }
+     /**
+@@ -143,7 +143,7 @@ export class SnapshotManager {
+                 this.log.warn("snapshot.failed", { reason: effective, error: errorMessage(err) });
+                 // Code only: an error message can carry a path or a record body.
+                 const code = typeof err?.code === "string" && /^[A-Z][A-Z0-9_]{1,31}$/.test(err.code) ? err.code : null;
+-                emitHotAudit("hot_refresh_failed", { reason: auditReason(effective), code }, this.engine, code ?? "failed");
++                emitHotAudit("hot_refresh_failed", { reason: auditReason(effective), code }, this.engine, code ?? "failed", this.log);
+             }
+         })();
+         this.inflight = work;
+@@ -161,7 +161,7 @@ export class SnapshotManager {
+                         reason: auditReason(effective),
+                         budgetMs,
+                         bytes: Buffer.byteLength(this.snap?.block?.text ?? "", "utf8"),
+-                    }, this.engine, auditReason(effective) + "|" + budgetMs);
++                    }, this.engine, auditReason(effective) + "|" + budgetMs, this.log);
+                     // Keep `dirty` so the next pre-step retries; `work` keeps running in
+                     // the background and its result is adopted when it settles.
+                 }

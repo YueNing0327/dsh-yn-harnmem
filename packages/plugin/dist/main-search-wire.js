@@ -2,7 +2,8 @@
 // compression to the first-step wire budget. Never remove lower-ranked IDs just to
 // make more room for top-1 text; a note remains directly readable by ID.
 import { cutSafe } from './search-fold.js';
-const bytes = Buffer.byteLength, MAX_BYTES = 8000;
+import { SEARCH_WIRE_BYTES as MAX_BYTES } from './search-fallback.js';
+const bytes = Buffer.byteLength;
 export function fixedSearchWire(wire) {
     if (bytes(wire) <= MAX_BYTES) return wire;
     const view = JSON.parse(wire);

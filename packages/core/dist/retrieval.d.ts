@@ -99,10 +99,12 @@ export interface HotIssue {
     sources?: number;
 }
 /** Expired active rows are excluded before allocation; warnings include validTo_expired:<id>. */
+export declare function isCurrentlyValid(doc: {status?: string; validFrom?: number; validTo?: number | null}, at: number): boolean;
 export interface HotContextLayout {
     ruleBytes:number;
     ruleCandidates:import('./types.js').RuleCandidate[];
     earliestValidTo: number | null;
+    nextValidFrom: number | null;
     warnings: string[];
     blockedIds: string[];
     sections: string[];

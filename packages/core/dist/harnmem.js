@@ -8,7 +8,7 @@ import { residencyStats } from './index-residency.js';
 import { freshness } from './freshness.js';
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
-import {literalFields, redactFields, writable, entryDisabled} from './record-policy.js';
+import {literalFields, redactFields, redactText, writable, entryDisabled} from './record-policy.js';
 import { poolOf, validatePool } from './pool.js';
 import { rulePoolFit } from './pool-quota.js';
 import { HARNMEM_API_VERSION } from "./types.js";
@@ -25,6 +25,21 @@ import { buildDigest, runExtractionAttempt } from "./extract.js";
 import { deployDefaultAssets, loadSynonymGroups } from "./assets.js";
 import { sha256Hex, dayKey, newMemoryId, parseTimestamp, readTextIfExists, withTimeout, } from "./util.js";
 import { resolveHome } from './home-layout.js';
+const normalizedTitle = title => title.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+const titleDigest = title => sha256Hex(normalizedTitle(title));
+// A checkpoint pending slot keeps an immutable matching hash and a display-only
+// title. Legacy rows carry the raw title; never let it reach another audit row.
+function safeSlot(slot) {
+    if (!slot || typeof slot !== 'object') return slot;
+    const raw = typeof slot.title === 'string' ? slot.title : '';
+    return {...slot,
+        titleHash: /^[a-f0-9]{64}$/.test(slot.titleHash ?? '') ? slot.titleHash : titleDigest(raw),
+        title: redactText(raw)};
+}
+export function safeCheckpoint(cp) {
+    if (!cp || typeof cp !== 'object' || !Array.isArray(cp.pending)) return cp;
+    return {...cp, pending: cp.pending.map(safeSlot)};
+}
 import { sharedRecords, sharedWriter } from './shared-layer.js';
 
 import { lifecycleRecord } from './lifecycle-read.js';
@@ -204,8 +219,9 @@ export class HarnMem {
         const today = dayKey(this.now());
         const sharedSignature = await this.sharedSourceSignature();
         const seq=await this.store.getSeq();
-        const expires = this.session.snapshot?.earliestValidTo;
-        const dirty = (expires != null && this.now() >= expires) || seq !== this.session.contextSeq || this.config.readOnly || this.session.contextDirty || !this.session.snapshot || this.session.date !== today || (sharedSignature !== null && sharedSignature !== this.session.sharedSignature);
+        const snapshot = this.session.snapshot;
+        const boundary = Math.min(snapshot?.earliestValidTo ?? Infinity, snapshot?.nextValidFrom ?? Infinity);
+        const dirty = this.now() >= boundary || seq !== this.session.contextSeq || this.config.readOnly || this.session.contextDirty || !this.session.snapshot || this.session.date !== today || (sharedSignature !== null && sharedSignature !== this.session.sharedSignature);
         if (!dirty && this.session.snapshot)
             return this.session.snapshot;
         const effective = reason ?? this.session.pendingReason ?? "session_start";
@@ -290,7 +306,7 @@ export class HarnMem {
             if (aliasTarget) {
                 if (!this.config.sharedDir || !/^mem_[A-Za-z0-9_-]+$/.test(aliasTarget)) return null;
                 const found = await this.store.findRecord(aliasTarget);
-                if (!found || found.record.status !== 'active' || found.shard.scope !== 'user' || found.record.sensitive || ['project','decision','permission','config'].includes(found.record.category) || !['user','feedback'].includes(found.record.type) || /权限|授权|配置|设置|桌面|项目|决策|permission|config|desktop|project|decision/i.test([found.record.title,found.record.description,found.record.content,...(found.record.aliases??[])].join(' '))) return null;
+                if (!found || found.record.status !== 'active' || found.shard.scope !== 'user' || found.record.sensitive || ['project','decision','permission','config'].includes(found.record.category) || !['user','feedback'].includes(found.record.type) || /权限|授权|配置|(?:安全|系统|审批|沙箱)设置|决策|\b(?:permission|config|decision)\b/i.test([found.record.title,found.record.description,found.record.content,...(found.record.aliases??[])].join(' '))) return null;
                 const aliases = aliasesOf([...(found.record.aliases || []),...input.aliases]);
                 if (!aliases.includes(input.aliases[0])) return null;
                 await this.store.writeRecord(found.shard,{...found.record,aliases:redactFields(aliases)});
@@ -704,7 +720,7 @@ export class HarnMem {
     // ---------------------------------------------------------------- read side
     async search(opts) {
         const started = performance.now();
-        const result = this.config.readOnly
+        const result = this.config.readOnly || Number.isFinite(opts?._searchClock)
             ? await stableRead(this.store, this.config.sharedDir, () => this.retriever.search(opts))
             : await this.retriever.search(opts);
         if (!this.config.readOnly) await this.autoFlushUsage();
@@ -954,7 +970,7 @@ export class HarnMem {
         writable(this.config);
         let result, last;
         try {
-            last = await this.extractCheckpoint(input.sessionId ?? this.session.id);
+            last = safeCheckpoint(await this.extractCheckpoint(input.sessionId ?? this.session.id));
             result = await this.sessionEndRecorded(input, last);
         }
         catch (error) {
@@ -977,7 +993,7 @@ export class HarnMem {
             if (result.checkpoint) this.session.extracted = true;
         } catch (err) {
             this.session.extractFailures++;
-            const {checkpoint, coverageStatus, pendingExpired, pendingExpiredBodyHashes, pendingSuperseded, ...outcome} = result;
+            const {checkpoint, coverageStatus, pendingExpired, pendingExpiredBodyHashes, pendingSuperseded, invalidRetry, ...outcome} = result;
             return {...outcome, ...windowExhaustion(null), pendingCount:last?.pending.length ?? 0, status:'failed', errorCode:'ERR_EXTRACT_CHECKPOINT',
                 error:'checkpoint persistence failed: ' + (err?.code ?? err?.message ?? 'unknown')};
         }
@@ -1047,11 +1063,13 @@ export class HarnMem {
             const prepared = input.prepareExtraction ? await input.prepareExtraction(messages) : messages;
             const extractionMessages = prepared.filter(m => this.session.coveredMessages?.get(m.seq) !== m.text);
             if (!extractionMessages.length) return skip('already_recorded');
-            const existing = await this.existingRefs(buildDigest(extractionMessages));
+            const existing = await this.existingRefs(buildDigest(extractionMessages, undefined, input.digestWindow));
             // The attempt owns its own deadline and abort channel, so a late
             // response can never be parsed or written after we stop waiting.
             const extractionResult = await runExtractionAttempt(this.config.llm, this.config, {
                 messages: extractionMessages,
+                digestWindow: input.digestWindow,
+                requireVerifiedEvidence: input.requireVerifiedEvidence,
                 sessionId,
                 existing,
                 evidenceOnly:supplement ? last.pending.map(({key,title,type,range})=>({key,title,type,range})) : undefined,
@@ -1060,6 +1078,10 @@ export class HarnMem {
             });
             const { records: extracted, responseStatus, elapsedMs, maxTokens: usedMaxTokens, digestChars, model } = extractionResult;
             const cost = {
+                ...(extractionResult.inputCount === undefined ? {} : {
+                    inputCount: extractionResult.inputCount, passedCount: extractionResult.passedCount,
+                    rejectionReasons: extractionResult.rejectionReasons,
+                }),
                 ...(elapsedMs === undefined ? {} : { elapsedMs }),
                 ...(usedMaxTokens === undefined ? {} : { maxTokens: usedMaxTokens }),
                 ...(digestChars === undefined ? {} : { digestChars }),
@@ -1083,7 +1105,8 @@ export class HarnMem {
             const writeErrors = [];
             const ambiguousKeys = new Set();
             for (const [index,memory] of (truncated ? [] : extracted).entries()) {
-                const title=memory.title.normalize('NFKC').trim().toLowerCase().replace(/\s+/g,' ');
+                const title=normalizedTitle(memory.title);
+                const titleHash=titleDigest(title);
                 const bodyHash = sha256Hex(memory.content);
                 const identity=sha256Hex(JSON.stringify([sessionId,range,memory.type,title,bodyHash]));
                 const refs = evidenceRefs(memory.evidenceRefs);
@@ -1101,7 +1124,9 @@ export class HarnMem {
                         ref.seq >= slot.range[0] && ref.seq <= slot.range[1]);
                     return slot.range[0] <= range[1] && range[0] <= slot.range[1];
                 });
-                const exact = compatible.filter(slot => slot.title === title);
+                // Immutable identity is the normalized-title digest; the stored
+                // `title` is display-only and may already be masked.
+                const exact = compatible.filter(slot => slot.titleHash !== undefined ? slot.titleHash === titleHash : slot.title === title);
                 // 0.4.36 slots contain only a full-version hash. For those,
                 // accept unchanged metadata or an explicit key; never guess a body.
                 let matches;
@@ -1176,7 +1201,7 @@ export class HarnMem {
                 }
                 catch (err) {
                     if (err?.code==='ERR_EVIDENCE_REQUIRED') {
-                        pending.set(key,{key,title:item?.title??title,type:memory.type,range:item?.range??range,batchKey:item?.batchKey??batchKey,bodyHash:item?.bodyHash ?? bodyHash,summaryHash:item?.summaryHash ?? sha256Hex(memory.description.replace(/^Summary: /u, '')),claimHash:item?.claimHash ?? sha256Hex(JSON.stringify([memory.type,memory.title,memory.description,memory.content])),rounds:item?.rounds??1});
+                        pending.set(key,{key,title:item?.title??redactText(memory.title),titleHash:item?.titleHash??titleHash,type:memory.type,range:item?.range??range,batchKey:item?.batchKey??batchKey,bodyHash:item?.bodyHash ?? bodyHash,summaryHash:item?.summaryHash ?? sha256Hex(memory.description.replace(/^Summary: /u, '')),claimHash:item?.claimHash ?? sha256Hex(JSON.stringify([memory.type,memory.title,memory.description,memory.content])),rounds:item?.rounds??1});
                         evidenceErrors.push({index,code:err.code});
                     } else writeErrors.push({index,code:err?.code ?? 'ERR_EXTRACT_WRITE'});
                 }
@@ -1187,13 +1212,14 @@ export class HarnMem {
                 // run retries the same session because no `done` audit line exists.
                 return { status: 'skipped', added, updated, merged, superseded, suggested, skipped, skipReason: 'truncated', parsedRecords: extractionResult.parsedRecords ?? 0, ...cost };
             }
-            this.session.contextDirty = true;
-            this.session.pendingReason = 'memory_write';
             if (responseStatus !== 'ok') {
                 this.session.extractFailures++;
                 // Late/aborted responses are never written: extracted was empty.
-                return { status: 'failed', added, updated, merged, superseded, suggested, skipped, error: 'extraction: ' + responseStatus, ...cost };
+                const invalid = responseStatus === 'all_invalid' ? {failureReason: 'all_invalid', errorCode: 'ERR_EXTRACT_ALL_INVALID'} : {};
+                return { status: 'failed', added, updated, merged, superseded, suggested, skipped, error: 'extraction: ' + responseStatus, ...invalid, ...cost };
             }
+            this.session.contextDirty = true;
+            this.session.pendingReason = 'memory_write';
             if(writeErrors.length)return {status:'failed',writeErrors,errorCode:'ERR_EXTRACT_WRITE',error:'candidate write failed',added,updated,merged,superseded,suggested,skipped,...cost};
             for (const slot of last?.pending ?? []) if (ambiguousKeys.has(slot.key) && pending.has(slot.key)) pending.set(slot.key, slot);
             for (const key of priorKeys) {
@@ -1259,6 +1285,11 @@ export class HarnMem {
                 ...(result.error ? { error: result.error } : {}),
                 ...(result.checkpoint ? {coverageStatus:result.coverageStatus,pendingExpired:result.pendingExpired,pendingSuperseded:result.pendingSuperseded,checkpoint:result.checkpoint,rejectedNoEvidence:result.rejectedNoEvidence,evidenceErrors:result.evidenceErrors} : {}),
                 ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+                ...(result.failureReason ? { failureReason: result.failureReason } : {}),
+                ...(result.invalidRetry ? { invalidRetry: result.invalidRetry } : {}),
+                ...(result.inputCount === undefined ? {} : {
+                    inputCount: result.inputCount, passedCount: result.passedCount, rejectionReasons: result.rejectionReasons,
+                }),
                 ...(result.parsedRecords === undefined ? {} : { parsedRecords: result.parsedRecords }),
                 ...(result.elapsedMs === undefined ? {} : { elapsedMs: result.elapsedMs }),
                 ...(result.maxTokens === undefined ? {} : { maxTokens: result.maxTokens }),
@@ -1275,7 +1306,7 @@ export class HarnMem {
             });
         }
         catch (err) {
-            if (result.checkpoint) throw err;
+            if (result.checkpoint || result.invalidRetry) throw err;
         }
     }
     async existingRefs(digest) {

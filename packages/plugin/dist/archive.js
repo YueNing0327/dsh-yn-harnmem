@@ -23,6 +23,7 @@
 import { promises as fs } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve as resolvePath, sep } from 'node:path';
+import { sourceDay } from './search-note-dates.js';
 import { zstdDecompressSync } from 'node:zlib';
 import { setImmediate as yieldLoop } from 'node:timers/promises';
 import { digestFromEvent } from './digest.js';
@@ -87,22 +88,28 @@ function text(blocks) {
     if (typeof blocks === 'string') return blocks;
     return Array.isArray(blocks) ? blocks.filter(b => b && b.type === 'text').map(b => b.text).join('\n') : '';
 }
-export async function readArchive(paths, session, evidence = false) {
+export async function readArchive(paths, session, evidence = false, budget, strictDream = false) {
     let header, sensitiveHeader = false;
     const bySeq = new Map();
     for (const file of paths || []) {
-        const packed = await fs.readFile(file);
+        const packed = await (budget?.read(file) ?? fs.readFile(file));
         let carry = Buffer.alloc(0), frames = 0;
         function ingest(line) {
             if (!line.trim()) return;
             const e = JSON.parse(line);
             if (e.type === 'session') {
-                if (e.id && e.id !== session) throw new Error('archive session mismatch: ' + session);
-                sensitiveHeader ||= e.sensitive === true;
+                if ((budget?.verbatim || e.id) && e.id !== session) throw new Error('archive session mismatch: ' + session);
+                if (budget?.verbatim && header && header.projectId !== e.projectId) throw Error('archive project changed');
+                if (strictDream && (e.id !== session || (header && (header.cwd !== e.cwd || header.projectId !== e.projectId)))) throw Error('ambiguous dream archive');
+                sensitiveHeader ||= e.sensitive === true || (strictDream && Boolean(e.parentSession || e.delegationDepth > 0 || e.origin === 'subagent'));
                 if (!header || e.origin === 'subagent') header = e;
             } else if (Number.isSafeInteger(e.seq) && e.seq >= 0) {
+                if (strictDream && bySeq.has(e.seq)) throw Error('ambiguous dream coordinate');
                 // Background digest/dream consumers retain their original name-only projection.
-                if (evidence) { bySeq.set(e.seq, e); return; }
+                if (evidence) {
+                    if (budget?.verbatim && bySeq.has(e.seq)) throw Error('duplicate archive coordinate');
+                    bySeq.set(e.seq, e); return;
+                }
                 const d = e.data || {};
                 const message = d.message && typeof d.message === 'object' ? d.message : null;
                 const body = e.type === 'user/message' ? text(d.content) : e.type === 'assistant/message'
@@ -112,7 +119,12 @@ export async function readArchive(paths, session, evidence = false) {
             }
         }
         for (let pos = 0; pos < packed.length;) {
-            const { buffer, engine } = zstdDecompressSync(packed.subarray(pos), { info: true });
+            const decode = budget?.decodeOptions();
+            let frame;
+            try { frame = zstdDecompressSync(packed.subarray(pos), {info:true, ...decode}); }
+            catch (error) { budget?.failedDecode(); throw error; }
+            const {buffer, engine} = frame;
+            budget?.decoded(buffer.length);
             if (!(engine.bytesWritten > 0)) throw new Error('invalid zstd frame');
             pos += engine.bytesWritten;
             const bytes = carry.length ? Buffer.concat([carry, buffer]) : buffer;
@@ -244,10 +256,16 @@ function normalizeEvent(event) {
  * Every raw archive that claims this session id, found by listing the fixed root
  * (never by joining a caller-supplied path). The manifest decides sensitivity.
  */
-export async function rawOwners(session) {
+export async function rawOwners(session, readOnly = false, budget) {
     if (!validName(session)) return [];
     const root = rawRoot();
-    await ensureRawReady(root);
+    if (readOnly) {
+        const migrating = await fs.lstat(resolvePath(root) + '.raw-migrate.lock').then(() => true, err => {
+            if (err.code === 'ENOENT') return false;
+            throw err;
+        });
+        if (migrating) throw new Error('raw migration or recovery is active');
+    } else await ensureRawReady(root);
     let projects;
     try {
         projects = await fs.readdir(root, { withFileTypes: true });
@@ -291,7 +309,7 @@ export async function rawOwners(session) {
             }
             const eventStat=await fs.lstat(join(dir,'events.jsonl.zst'));
             if(!eventStat.isFile() || eventStat.isSymbolicLink()) throw new Error('linked or invalid event log');
-            manifest = JSON.parse(await fs.readFile(manifestFile, 'utf8'));
+            manifest = JSON.parse(await (budget?.read(manifestFile, 'utf8') ?? fs.readFile(manifestFile, 'utf8')));
         }
         catch (err) {
             // A matching session directory without a readable manifest is not authority for legacy fallback.
@@ -302,7 +320,8 @@ export async function rawOwners(session) {
             owners.push({ project: entry.name, dir, manifest: null, sensitive: true, problem: 'invalid-manifest' });
             continue;
         }
-        if (manifest.sessionId !== session || manifest.project !== entry.name || !['harnmem-raw/v1','harnmem-raw/v3'].includes(manifest.schema) || typeof manifest.sensitive !== 'boolean') {
+        if (manifest.sessionId !== session || manifest.project !== entry.name ||
+            (manifest.schema === 'harnmem-raw/v3' && (manifest.header?.projectId !== entry.name || manifest.header?.id !== session)) || !['harnmem-raw/v1','harnmem-raw/v3'].includes(manifest.schema) || typeof manifest.sensitive !== 'boolean') {
             owners.push({project:entry.name,dir,manifest:null,sensitive:true,problem:'manifest-identity'});continue;
         }
         owners.push({
@@ -333,20 +352,20 @@ function pickOwner(owners, projectId, allowSensitive = false) {
     return usable.length === 1 ? usable[0] : null;
 }
 
-async function locateRaw(owner, seq) {
-    return locateEvidence({root:rawRoot(),project:owner.project,sessionId:owner.manifest.sessionId,seq});
+async function locateRaw(owner, seq, noteArchives, budget) {
+    return locateEvidence({root:rawRoot(),project:owner.project,sessionId:owner.manifest.sessionId,seq,noteArchives,budget});
 }
 /**
  * One decode per session per call: the memo holds the in-flight promise.
  * Returns {header, events} or null -- the header must survive, because a legacy
  * archive can be flagged sensitive only there.
  */
-async function loadArchive(session, memo) {
+async function loadArchive(session, memo, budget) {
     if (memo && memo.has(session)) return memo.get(session);
     const pending = (async () => {
         const files = (await archives(session)).get(session);
         if (!files) return null;
-        const { header, events } = await readArchive(files, session, true);
+        const { header, events } = await readArchive(files, session, true, budget);
         return { header, events };
     })();
     if (memo) memo.set(session, pending);
@@ -370,7 +389,9 @@ export async function resolveEvidence(ref, context, options) {
     const wantText = Boolean(options && options.wantText === true);
     const base = { session: ref && ref.session !== undefined ? ref.session : null, seq: ref && ref.seq !== undefined ? ref.seq : null };
     if (!validCoordinate(ref)) return { ...base, status: 'invalid-coordinate', source: null, sensitive: false, text: null, textDenied: 'invalid-coordinate' };
-    const owners = await rawOwners(ref.session);
+    if (scope.searchScope !== undefined && !['all','project'].includes(scope.searchScope))
+        return {...base,status:'unavailable',source:null,sensitive:false,text:null,textDenied:'scope'};
+    const owners = await (scope.readRawOwners?.(ref.session) ?? rawOwners(ref.session));
     const sensitive = owners.some(o => o.sensitive === true);
     const sameSession = typeof scope.sessionId === 'string' && scope.sessionId === ref.session;
     // Only a sensitive session may read its own sensitive archive; the grant is
@@ -384,7 +405,7 @@ export async function resolveEvidence(ref, context, options) {
         // A sensitive archive is terminal: the raw copy may confirm that the seq
         // exists, but it yields no text and never falls back into unmarked storage.
         try {
-            event = await locateRaw(owner, ref.seq);
+            event = await locateRaw(owner, ref.seq, options?.noteArchives, options?.noteBudget);
         }
         catch (err) {
             return { ...base, status: 'unreadable-archive', source: 'raw', sensitive: sensitive, project: owner.project, text: null, textDenied: 'unreadable', error: String(err.code || err.message || 'error') };
@@ -397,7 +418,7 @@ export async function resolveEvidence(ref, context, options) {
     if (!event) {
         // A raw miss is not the end: a legacy coordinate may live only in the DSH
         // archive. The fallback keeps its own header so its sensitivity travels.
-        const loaded = await loadArchive(ref.session, scope.memo).catch(() => null);
+        const loaded = await loadArchive(ref.session, scope.memo, options?.noteBudget).catch(() => null);
         const events = loaded ? loaded.events : null;
         headerSensitive = Boolean(loaded && loaded.header && loaded.header.sensitive === true);
         const hit = events ? (events.find(e => e.seq === ref.seq) || null) : null;
@@ -430,7 +451,7 @@ export async function resolveEvidence(ref, context, options) {
     // the same project (m00312).
     else if (flagged && !(sensitiveCaller(scope) && sameSession)) { textDenied = 'archive-sensitive'; reasoningDenied = 'archive-sensitive'; }
     else if (source === 'raw') {
-        if (!(sameSession || (project !== null && scope.projectId === project))) { textDenied = 'cross-project'; reasoningDenied = 'cross-project'; }
+        if (owner?.manifest.schema === 'harnmem-raw/v3' ? (!scope.projectId || owner.manifest.header?.projectId !== scope.projectId) : !(sameSession || (project !== null && scope.projectId === project))) { textDenied = 'cross-project'; reasoningDenied = 'cross-project'; }
     }
     else if (!sameSession) { textDenied = 'archive-fallback-other-session'; reasoningDenied = 'archive-fallback-other-session'; }
     // A reasoning block is the same material as a message body: it passes the
@@ -450,6 +471,7 @@ export async function resolveEvidence(ref, context, options) {
         text: textDenied ? null : body,
         textDenied,
         ...(body === null ? { empty: true } : {}),
+        ...(options?.noteBudget && normalized.text?.length > MAX_TEXT ? {textClipped: true} : {}),
         ...(thinking === null ? {} : { reasoning: reasoningDenied ? null : thinking, reasoningDenied: thinking === null ? null : reasoningDenied }),
     };
 }
@@ -478,7 +500,7 @@ async function authorizedRef(ref, scope) {
     if (typeof scope.sessionId === 'string' && scope.sessionId === ref.session) return { ok: true };
     const projectId = scope.projectId;
     if (!projectId) return { ok: false, why: 'untrusted-session' };
-    const owners = await rawOwners(ref.session).catch(() => []);
+    const owners = await (scope.readRawOwners?.(ref.session) ?? rawOwners(ref.session)).catch(() => []);
     // Only a clean (non-sensitive, readable) archive in the caller's own project
     // authorizes a foreign session coordinate; anything else stays closed, and a
     // session with no archive at all is not authorized either.
@@ -486,6 +508,147 @@ async function authorizedRef(ref, scope) {
     return own ? { ok: true } : { ok: false, why: 'untrusted-session' };
 }
 
+// Only resolve cited coordinates for H2, without indexing or modifying archives.
+export const NOTE_SOURCE_LIMITS = Object.freeze({sessions:8, refs:24, packed:2*1024*1024, decoded:8*1024*1024});
+function verifiedUtterances(events, scope) {
+    let last = -1, lastTime = -Infinity;
+    const rows = new Map();
+    for (const event of events) {
+        if (!Number.isSafeInteger(event.seq) || event.seq <= last) throw Error('invalid archive order');
+        last = event.seq;
+        const d = event.data ?? {};
+        const time = event.time ?? event.ts ?? d.message?.timestamp;
+        const ms = typeof time === 'number' ? time : Date.parse(time);
+        if (time != null) {
+            if (!Number.isFinite(ms) || ms < lastTime) throw Error('invalid archive time order');
+            lastTime = ms;
+        }
+        if (!['user/message', 'assistant/message'].includes(event.type)) continue;
+        const role = event.type.split('/')[0];
+        const day = sourceDay(time);
+        if (!day || !Number.isFinite(ms) || ms > scope.latest || (d.role && d.role !== role) ||
+            (d.message?.role && d.message.role !== role) || (role === 'user' && d.source?.kind && d.source.kind !== 'user')) continue;
+        const content = d.message?.content ?? d.content;
+        const blocks = Array.isArray(content) ? content.filter(part => part?.type === 'text') : null;
+        const body = blocks ? (blocks.length === 1 ? blocks[0].text : null) : content;
+        if (typeof body !== 'string' || !body.trim() || /\x00|harnmem:hot-index|HarnMem memory \(cross-harness; stable snapshot\)/iu.test(body)) continue;
+        const text = redactRawText(body);
+        if (!text.replace(/\[已脱敏\]/g, '').trim()) continue;
+        const redactedSpans = Array.from(text.matchAll(/\[已脱敏\]/g), m => ({start:m.index, end:m.index + m[0].length, placeholder:m[0]}));
+        rows.set(event.seq, redactedSpans.length ? {time, day, role, text, redacted:true, redactedSpans} : {time, day, role, text});
+    }
+    return rows;
+}
+
+function queryHeader(header, session) {
+    return header?.id === session && !header.sensitive && !header.parentSession &&
+        header.origin !== 'subagent' && !(header.delegationDepth > 0);
+}
+
+async function queryUtterance(ref, scope, archives, budget) {
+    if (!['all','project'].includes(scope.searchScope) || !scope.projectId || scope.sensitive) return null;
+    if (!archives.has(ref.session)) archives.set(ref.session, (async () => {
+        const owners = await scope.readRawOwners(ref.session);
+        if (owners.length) {
+            const [owner] = owners;
+            if (owners.length !== 1 || owner.problem || owner.sensitive || owner.project !== scope.projectId ||
+                owner.manifest?.header?.projectId !== scope.projectId || !queryHeader(owner.manifest.header, ref.session) || owner.manifest.schema !== 'harnmem-raw/v3' ||
+                !Number.isSafeInteger(owner.manifest.lastSeq)) return null;
+            const a = await readRawSession({root:rawRoot(), project:owner.project, sessionId:ref.session,
+                messagesOnly:true, readOnly:true, read:budget.read, budget});
+            if (JSON.stringify(a.manifest) !== JSON.stringify(owner.manifest)) return null;
+            return verifiedUtterances(a.events, scope);
+        }
+        if (ref.session !== scope.sessionId) return null;
+        const a = await loadArchive(ref.session, scope.memo, budget);
+        if (!queryHeader(a?.header, ref.session) || a.header.projectId !== scope.projectId) return null;
+        return verifiedUtterances(a.events, scope);
+    })());
+    return (await archives.get(ref.session))?.get(ref.seq) ?? null;
+}
+
+export function noteSourceReader(scope, blocked = () => false, verbatim = false) {
+    const owners = new Map(), noteArchives = new Map(), cache = new Map(), sessions = new Set();
+    let packed = NOTE_SOURCE_LIMITS.packed, decoded = NOTE_SOURCE_LIMITS.decoded;
+    const deny = () => Error('note source budget');
+    const budget = {
+        verbatim,
+        async read(path, encoding) {
+            if (!packed) throw deny();
+            let before;
+            if (verbatim) {
+                const normalized = resolvePath(path);
+                const actual = await fs.realpath(normalized);
+                const key = value => process.platform === 'win32' ? value.toLowerCase() : value;
+                before = await fs.lstat(normalized);
+                if (key(actual) !== key(normalized) || before.isSymbolicLink() || !before.isFile() || before.nlink !== 1) throw deny();
+            }
+            const file = await fs.open(path, 'r');
+            try {
+                const {size, dev, ino, mtimeMs, ctimeMs} = await file.stat();
+                if (before && (dev !== before.dev || ino !== before.ino || mtimeMs !== before.mtimeMs || ctimeMs !== before.ctimeMs)) throw deny();
+                if (size > packed) { packed = 0; throw deny(); }
+                const bytes = Buffer.alloc(size);
+                // A file growing after stat can never cause an unbounded read.
+                packed -= size;
+                for (let pos = 0; pos < size;) {
+                    const {bytesRead} = await file.read(bytes, pos, size-pos, pos);
+                    if (!bytesRead) throw Error('note source changed');
+                    pos += bytesRead;
+                }
+                const after = await file.stat();
+                if (after.size !== size || (verbatim && (after.mtimeMs !== mtimeMs || after.ctimeMs !== ctimeMs))) throw Error('note source changed');
+                return encoding ? bytes.toString(encoding) : bytes;
+            } finally { await file.close(); }
+        },
+        decodeOptions() {
+            if (!decoded) throw deny();
+            return {maxOutputLength:decoded};
+        },
+        decoded(bytes) { decoded -= bytes; },
+        failedDecode() { decoded = 0; },
+    };
+    const ctx = {...scope, memo: new Map(), readRawOwners(session) {
+        if (!owners.has(session)) owners.set(session, rawOwners(session, true, budget));
+        return owners.get(session);
+    }};
+    let queue = Promise.resolve();
+    async function readRefs(refs) {
+        const rows = [], unique = new Map(), incomplete = {complete:false, rows:[]};
+        if ((verbatim || scope.searchScope !== undefined) && !['all','project'].includes(scope.searchScope)) return incomplete;
+        for (const ref of refs) {
+            if (!validCoordinate(ref) || blocked(ref.session)) return incomplete;
+            unique.set(JSON.stringify([ref.session, ref.seq]), ref);
+            if (unique.size > NOTE_SOURCE_LIMITS.refs) return incomplete;
+        }
+        const pending = [...unique].filter(([key]) => !cache.has(key));
+        const next = new Set([...sessions, ...pending.map(([,ref]) => ref.session)]);
+        if (next.size > NOTE_SOURCE_LIMITS.sessions || cache.size + pending.length > NOTE_SOURCE_LIMITS.refs) return incomplete;
+        for (const [key, ref] of pending) {
+            sessions.add(ref.session);
+            let source = null;
+            try {
+                if (verbatim) source = await queryUtterance(ref, ctx, noteArchives, budget);
+                else if ((await authorizedRef(ref, ctx)).ok) {
+                    const row = await resolveEvidence(ref, ctx, {wantText:true, noteArchives, noteBudget:budget});
+                    if (row.status === 'located' && !row.textDenied && !row.textClipped && row.text &&
+                        ['user/message','assistant/message'].includes(row.type)) source = {time:row.time, text:row.text};
+                }
+            } catch { /* Indistinguishable from other incomplete proofs. */ }
+            cache.set(key, source);
+        }
+        for (const [key, ref] of unique) {
+            if (!cache.get(key) || blocked(ref.session)) return incomplete;
+            rows.push(cache.get(key));
+        }
+        return {complete:true, rows};
+    }
+    return refs => {
+        const next = queue.then(() => readRefs(refs));
+        queue = next.then(() => {}, () => {});
+        return next;
+    };
+}
 export const DEFAULT_EVIDENCE_POLICY = Object.freeze({ allowExternalEvidence: true, maxExternalRefs: 3 });
 export async function validateRefs(input, state, policy = DEFAULT_EVIDENCE_POLICY) {
     if (!Array.isArray(input)) throw new Error('evidenceRefs must be an array');
@@ -542,14 +705,14 @@ export async function validateRefs(input, state, policy = DEFAULT_EVIDENCE_POLIC
  *
  * Two independent privacy rules apply, because this surface is model-facing:
  *  - a sensitive *archive* is terminal: coordinates stay, no segment, no fallback;
- *  - a sensitive *memory* keeps the located segment's shape but loses its text.
+ *  - a sensitive *memory* returns only its id and sensitivity, without opening evidence.
  * Text from another project's raw archive is withheld for the same reason the
  * read tool withholds it: a coordinate alone does not grant cross-project text.
  */
 export async function auditMemory(record, options) {
     const opts = options || {};
     const { id, title, description, content } = record;
-    const memorySensitive = record?.sensitive === true;
+    if (record.sensitive === true) return {memory:{id,sensitive:true},status:'blocked-sensitive',evidence:[],memorySensitive:true};
     const window = Number.isSafeInteger(opts.window) ? Math.max(0, Math.min(4, opts.window)) : SEGMENT_WINDOW;
     const memo = new Map();
     const memory = { id, title, description, content }, evidence = [];
@@ -618,7 +781,7 @@ export async function auditMemory(record, options) {
             continue;
         }
         const unlocked = flagged && opts.sensitive === true && sameSession;
-        const denyText = Boolean(memorySensitive || (flagged && !unlocked) || (!sameSession && (!inProject || source==='archive')));
+        const denyText = Boolean((flagged && !unlocked) || (!sameSession && (!inProject || source==='archive')));
         const segment = timeline.slice(Math.max(0, i - window), i + window + 1)
             .map(event => denyText ? { seq: event.seq, type: event.type, time: event.time } : normalizeEvent(event))
             .map(({ seq, type, time, text, reasoning }) => ({
@@ -627,8 +790,7 @@ export async function auditMemory(record, options) {
                 ...(reasoning ? { reasoning: denyText ? null : clip(reasoning) } : {}),
             }));
         const row = { ...ref, status: 'located', source, segment };
-        if (memorySensitive) row.redacted = 'memory-sensitive';
-        else if (flagged && !unlocked) row.redacted = 'archive-sensitive';
+        if (flagged && !unlocked) row.redacted = 'archive-sensitive';
         else if (!sameSession && (!inProject || source==='archive')) row.redacted = 'cross-session';
         evidence.push(row);
     }
@@ -636,7 +798,6 @@ export async function auditMemory(record, options) {
         memory,
         status: !evidence.length ? 'no-evidence' : evidence.every(e => e.status === 'located') ? 'located' : 'missing-evidence',
         evidence,
-        ...(memorySensitive ? { memorySensitive: true } : {}),
     };
 }
 

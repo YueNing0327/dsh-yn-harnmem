@@ -79,25 +79,20 @@ export class Retriever {
     // Authored notes use the pilot tokenizer on the literal query, with no expansion.
     // Record aliases are indexed as first-class text, not navigation boosts.
     isEligible(doc, opts) {
+        // A mutable Markdown body whose last revision is newer has no verifiable historical bytes.
+        if (opts.snapshot && (!Number.isFinite(doc.created) || !Number.isFinite(doc.updated) ||
+            doc.created > opts.at || doc.updated > opts.at || doc.validFrom > opts.at)) return false;
+        if (opts.mode === 'current' && !isCurrentlyValid(doc, opts.at)) return false;
         if (doc.status === "dropped")
             return false;
         const allowedStatus = opts.includeArchived
             ? doc.status !== "dropped"
-            : opts.includeSuperseded || opts.asOf !== undefined
+            : opts.mode !== 'current'
                 ? doc.status === "active" || doc.status === "superseded"
                 : doc.status === "active";
         if (!allowedStatus)
             return false;
-        if (opts.asOf !== undefined) {
-            if (doc.validFrom > opts.asOf)
-                return false;
-            // "Valid at instant T" = validFrom <= T and not yet ended: a record is
-            // EXCLUDED only when its validity had already ended by asOf. Excluding
-            // on validTo > asOf (the old form) dropped exactly the records that
-            // were still valid at asOf and kept expired ones.
-            if (doc.validTo !== null && doc.validTo <= opts.asOf)
-                return false;
-        }
+        if (opts.mode === 'as-of' && !inValidityInterval(doc, opts.at)) return false;
         if (opts.entity && !doc.entities.some((e) => e.toLowerCase().includes(opts.entity)))
             return false;
         if (opts.timeWindow) {
@@ -173,12 +168,12 @@ export class Retriever {
      * verifying committed source, intermediate and target rows; a hidden/missing
      * link never grants visibility. List distinct legal endpoints rather than pick one. */
     async aliasNavigation(layers, corpus, query, eligible, opts, now) {
-        if (!query || eligible.asOf !== undefined || opts.includeHistory || opts.includeArchived) return null;
+        if (!query || eligible.mode !== 'current') return null;
         const key = aliasKey(query), ids = new Set();
-        const history = {...eligible, includeSuperseded:true};
+        const history = {...eligible, mode:'history'};
         for (const {index, shard, records} of layers) {
             const visible = doc => inShard(doc, shard) && this.isEligible(doc, history) &&
-                (opts.includeSensitive === true || !doc.sensitive) && doc.validFrom <= now;
+                (this.deps.allowSensitive === true || !doc.sensitive) && doc.validFrom <= now;
             for (const old of index.docs) {
                 if (old.status !== 'superseded' || !old.supersededBy || !matchesAlias(old, key) || !visible(old)) continue;
                 let doc = old;
@@ -205,7 +200,8 @@ export class Retriever {
         const started = Date.now();
         const config = this.deps.config;
         const retrieval = retrievalOf(config);
-        const now = this.now();
+        const snapshot = Number.isFinite(opts._searchClock);
+        const now = snapshot ? opts._searchClock : this.now();
         const query = (opts.query ?? "").trim();
         const limit = clamp(opts.limit ?? 8, 1, 50);
         const asOf = opts.asOf === undefined
@@ -225,8 +221,10 @@ export class Retriever {
         const overlay = sharedRecords(config.sharedDir);
         if (overlay.length) layers.push({shard:{scope:'shared', name:'shared'}, index:sharedIndex(overlay, config),
             records:new Map(overlay.map(r => [r.id, r]))});
-        const eligible = {asOf, includeSuperseded:Boolean(opts.includeHistory || asOf !== undefined),
-            includeArchived:Boolean(opts.includeArchived), timeWindow, entity:opts.entity?.toLowerCase()};
+        const mode = asOf !== undefined ? 'as-of' : opts.includeHistory || opts.includeArchived ? 'history' : 'current';
+        const eligible = {mode, at:mode === 'as-of' ? asOf : now,
+            includeArchived:Boolean(opts.includeArchived), timeWindow, snapshot, entity:opts.entity?.toLowerCase()};
+        if (snapshot && mode === 'as-of') config.sharedDir && layers.splice(shards.length);
         let corpus = this.rankAuthored(layers, terms, eligible);
         // Relax only the implicit window: scope, status, entity, and asOf still apply.
         if (timeWindow && corpus.candidates.length === 0) {
@@ -244,7 +242,7 @@ export class Retriever {
         let tokens = 0;
         for (const candidate of topK) {
             const cost = this.renderHitCost(candidate);
-            if (picked.length > 0 && tokens + cost > budget)
+            if (!opts._wireCandidates && picked.length > 0 && tokens + cost > budget)
                 break;
             picked.push(candidate);
             tokens += cost;
@@ -263,10 +261,11 @@ export class Retriever {
             const shard = candidate.shard;
             const record = shard.scope === 'shared' ? layers.at(-1).records.get(candidate.id) :
                 await this.deps.store.readRecord(shard, candidate.id);
-            if (!inShard(record, shard) || record.id !== candidate.id || record.status !== candidate.doc.status) continue;
+            if (!inShard(record, shard) || record.id !== candidate.id || record.status !== candidate.doc.status ||
+                (snapshot && (!this.isEligible(record, eligible) || record.updated !== candidate.doc.updated))) continue;
             const sensitive = candidate.doc.sensitive === true || record?.sensitive === true;
-            if (sensitive && opts.includeSensitive !== true) {
-                results.push({id: candidate.doc.id, title: sensitiveText(candidate.doc.title) ? "[敏感标题]" : candidate.doc.title, sensitive: true});
+            if (sensitive && this.deps.allowSensitive !== true) {
+                results.push({id: candidate.doc.id, title: "[敏感标题]", sensitive: true});
                 continue;
             }
             const snippet = extractSnippet(record.content, 400);
@@ -280,6 +279,7 @@ export class Retriever {
                 description: candidate.doc.description,
                 snippet,
                 ...(opts.includeContent === true && record ? { content: record.content } : {}),
+                ...(opts.includeEvidenceRefs === true ? { evidenceRefs: record.evidenceRefs ?? [] } : {}),
                 ...(sensitive ? {sensitive: true} : {}),
                 score: Number(candidate.score.toFixed(4)),
                 status: candidate.doc.status,
@@ -305,7 +305,7 @@ export class Retriever {
                 : undefined,
         };
         // Preserve the .8 JSON shape without serializing possibly sensitive bodies twice.
-        return Object.defineProperty(result, 'hits', {value:results, enumerable:false});
+        return Object.defineProperties(result, {hits:{value:results}, currentAt:{value:mode === 'current' ? now : undefined}});
     }
     async #writeShadow(query, ranked, abstained, wouldAbstain, now, opts) {
         const top = ranked[0];
@@ -351,12 +351,13 @@ export class Retriever {
         if (!shard) {
             const records = sharedRecords(this.deps.config.sharedDir);
             const record = records.find(r=>r.id === id);
-            if (record) return {record, backlinks:sharedIndex(records,this.deps.config).backlinks(id)};
+            if (record) return record.sensitive ? {record:{id,sensitive:true},backlinks:[]} : {record, backlinks:sharedIndex(records,this.deps.config).backlinks(id)};
             return null;
         }
         let record = await this.deps.store.readRecord(shard, id);
         if (!record)
             return null;
+        if (record.sensitive) return {record:{id,sensitive:true},backlinks:[]};
         const index = await this.deps.index.get(shard);
         const result = { record, backlinks: index.backlinks(id) };
         if (opts.includeHistory) {
@@ -365,7 +366,7 @@ export class Retriever {
             const seen = new Set();
             while (cursor && !seen.has(cursor.id)) {
                 seen.add(cursor.id);
-                chain.push(cursor);
+                if (!cursor.sensitive) chain.push(cursor);
                 if (!cursor.supersededBy)
                     break;
                 const next = await this.deps.store.findRecord(cursor.supersededBy);
@@ -390,6 +391,7 @@ export class Retriever {
                         bestVersion = candidate;
                 }
             }
+            if (bestVersion?.sensitive) return {record:{id:bestVersion.id,sensitive:true},backlinks:[]};
             if (bestVersion)
                 result.record = bestVersion;
             else
@@ -463,10 +465,10 @@ export class Retriever {
         }
         const diagnostics = layout.issues.length ? {issues: layout.issues} : {};
         if (!layout.hasContent) {
-            return { text: "", ruleBytes:0, ruleCandidates:layout.ruleCandidates, warnings: layout.warnings, earliestValidTo: layout.earliestValidTo, reason, snapshotAt: now, ids: [], tokensEstimate: 0, ...diagnostics };
+            return { text: "", ruleBytes:0, ruleCandidates:layout.ruleCandidates, warnings: layout.warnings, earliestValidTo: layout.earliestValidTo, nextValidFrom: layout.nextValidFrom, reason, snapshotAt: now, ids: [], tokensEstimate: 0, ...diagnostics };
         }
         const text = renderContextText(layout.sections, contextFooter(config.toolPrefix));
-        return { text, ruleBytes:layout.ruleBytes, ruleCandidates:layout.ruleCandidates, warnings: layout.warnings, earliestValidTo: layout.earliestValidTo, reason, snapshotAt: now, ids: layout.ids, tokensEstimate: layout.tokensEstimate, ...diagnostics };
+        return { text, ruleBytes:layout.ruleBytes, ruleCandidates:layout.ruleCandidates, warnings: layout.warnings, earliestValidTo: layout.earliestValidTo, nextValidFrom: layout.nextValidFrom, reason, snapshotAt: now, ids: layout.ids, tokensEstimate: layout.tokensEstimate, ...diagnostics };
     }
 }
 export const CONTEXT_HEADER = "## HarnMem memory (cross-harness; stable snapshot)";
@@ -493,6 +495,12 @@ export const CONTEXT_FOOTER = contextFooter();
  * the same docs/digests/options it renders identical bytes, which keeps the
  * injected block byte-stable across harness restarts.
  */
+function inValidityInterval(doc, at) {
+    return !(doc.validFrom > at || (doc.validTo != null && doc.validTo <= at));
+}
+export function isCurrentlyValid(doc, at) {
+    return doc?.status === 'active' && inValidityInterval(doc, at);
+}
 export function layoutHotContext(docs, digests, options) {
     const {now, budgetTokens, hotEntries, decayPerHour} = options;
     const legacy = options.legacyPinnedCap ?? (options.maxPinnedRule == null && options.maxPinnedProfile == null ? options.maxPinned : undefined);
@@ -509,6 +517,7 @@ export function layoutHotContext(docs, digests, options) {
     // Structured counterparts of the privacy warnings (see hot-coverage.ts): ids
     // only, no titles/bodies, so the audit row can never carry sensitive text.
     const expiredDocs = [], missingSensitiveDocs = [];
+    let nextValidFrom = null;
     // Exclude by id before counting either pool (including duplicate index entries).
     const active = docs.filter(doc => {
         if (doc.status !== 'active') return false;
@@ -516,6 +525,11 @@ export function layoutHotContext(docs, digests, options) {
         if (doc.validTo != null && doc.validTo <= now) {
             privacyWarnings.add('validTo_expired:' + doc.id);
             expiredDocs.push({ id: doc.id, scope: doc.scope, validTo: doc.validTo });
+            return false;
+        }
+        if (!isCurrentlyValid(doc, now)) {
+            if (doc.validTo == null || doc.validFrom < doc.validTo)
+                nextValidFrom = Math.min(nextValidFrom ?? Infinity, doc.validFrom);
             return false;
         }
         if (doc.sensitive === undefined) { privacyWarnings.add('sensitive_missing: ' + doc.id); missingSensitiveDocs.push({ id: doc.id, scope: doc.scope }); }
@@ -620,7 +634,7 @@ export function layoutHotContext(docs, digests, options) {
     const tokensEstimate = hasContent ? estimateTokens(renderContextText(out,footer)) : 0;
     // Budget overrun only: sitting at/near the cap is normal fill, never a symptom.
     if (bytes > budgetCaps.byteBudget || tokens > budgetCaps.tokenBudget) note('hot_budget', 'hot', {bytes, byteBudget:budgetCaps.byteBudget, tokens, tokenBudget:budgetCaps.tokenBudget});
-    return {segmentById,ruleBytes:hasContent ? ruleBytes : 0, ruleCandidates, earliestValidTo, sections:out, ids:selected.flat(), warnings, blockedIds, hasContent, tokensEstimate,
+    return {segmentById,ruleBytes:hasContent ? ruleBytes : 0, ruleCandidates, earliestValidTo, nextValidFrom, sections:out, ids:selected.flat(), warnings, blockedIds, hasContent, tokensEstimate,
         issues, eligibleIds:[...eligible], budget:{tokenBudget:budgetCaps.tokenBudget, byteBudget:budgetCaps.byteBudget}};
 }
 /** Render the exact injected block around a hot-index layout. */

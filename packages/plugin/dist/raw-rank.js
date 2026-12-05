@@ -17,8 +17,13 @@ export function projectMessages(events) {
     if (!Number.isSafeInteger(e?.seq) || e.seq<0 || !['user/message','assistant/message'].includes(e.type)) continue;
     const role=e.type.split('/')[0], d=e.data??{};
     if ((d.source?.kind && role==='user' && d.source.kind!=='user') || (d.role && d.role!==role) || (d.message?.role && d.message.role!==role)) continue;
-    const text=redactRawText(textOnly(d.message?.content??d.content).replace(HEADER,'').trim());
-    if(text) rows.push({seq:e.seq,role,time:stamp(e.time??e.ts??d.message?.timestamp),text});
+    const body = d.message?.content ?? d.content;
+    const time=stamp(e.time??e.ts??d.message?.timestamp);
+    const ms=/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/u.test(time)?Date.parse(time):NaN;
+    const text=redactRawText(textOnly(body).replace(HEADER,'').trim());
+    if(text) rows.push({seq:e.seq,role,time,ms,text,prefixOnly:d.sourceBodyComplete===false});
+    // Even an empty visible message can close the historical prefix.
+    else rows.push({seq:e.seq,role,time,ms,text:'',prefixOnly:false});
   }
   return rows;
 }
@@ -61,11 +66,11 @@ export function buildRawIndex(sessions) {
   }
   return {docs,postings,rowsBySession,avg:total/docs.length||1};
 }
-export function rankRaw(index,query,k=8){
+export function rankRaw(index,query,k=8,eligible=()=>true){
   const scores=new Map(),{docs,postings,avg}=index;
   for(const t of new Set(tokens(query))){const post=postings.get(t);if(!post)continue;
     const idf=Math.log1p((docs.length-post.length+0.5)/(post.length+0.5));
     for(const [i,f] of post)scores.set(i,(scores.get(i)??0)+idf*f*2.2/(f+1.2*(0.25+0.75*docs[i].len/avg)));
   }
-  return [...scores].sort((a,b)=>b[1]-a[1]||a[0]-b[0]).slice(0,k).map(([i,score])=>({...docs[i],score}));
+  return [...scores].filter(([i])=>eligible(docs[i])).sort((a,b)=>b[1]-a[1]||a[0]-b[0]).slice(0,k).map(([i,score])=>({...docs[i],score}));
 }

@@ -170,7 +170,7 @@ export function readColdInputs(options) {
                 const parsed = parseFrontmatter(view.text(join(dir,recordFileName(doc.id))));
                 if (parsed.noFrontmatter || parsed.errors.length) continue;
                 const record = recordFromFrontmatter(parsed.data, parsed.body, doc.id, 0);
-                if (record.id === doc.id) docs.push({...doc, pool:record.pool, tags:record.tags, status:record.status, validTo:record.validTo, sensitive: doc.sensitive === true || record.sensitive === true ? true : record.sensitive});
+                if (record.id === doc.id) docs.push({...doc, pool:record.pool, tags:record.tags, status:record.status, validFrom:record.validFrom, validTo:record.validTo, sensitive: doc.sensitive === true || record.sensitive === true ? true : record.sensitive});
             } catch { /* Unknown source is not safe to render. */ }
         }
     }

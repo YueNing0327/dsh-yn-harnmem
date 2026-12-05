@@ -3,7 +3,8 @@
 // retrieval scope from the same HarnMem shards. Any incomplete or unstable proof
 // returns the ordinary wire unchanged.
 import { createHash } from 'node:crypto';
-import { classifyV3, sharedRecords } from '@harnmem/core';
+import * as core from '@harnmem/core';
+const { classifyV3, sharedRecords } = core;
 
 const guards = new WeakMap();
 const FIXED_BYTES = 8000;
@@ -78,26 +79,18 @@ function recordInShard(record, shard) {
   return !!record && record.scope === shard.scope && (shard.scope !== 'project' || record.project === shard.project);
 }
 
-function asOfValue(value) {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value !== 'string' || !value.trim()) return null;
-  const s = value.trim();
-  const parsed = /^\d{4}-\d{2}-\d{2}$/.test(s) ? Date.parse(s + 'T23:59:59.999Z') : Date.parse(s);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-function eligibleDefault(record, options) {
+function eligibleDefault(record, options, currentAt) {
   // The ordinary search has a private time-expression parser and a fallback that
   // relaxes only that implicit window. The proof stays conservative for those
   // uncommon option paths: it cannot certify a strict refusal without an exact
   // retriever scope/filter reconstruction.
   if (options?.includeArchived || options?.includeHistory || options?.asOf !== undefined || options?.entity || options?.timeWindow) return null;
-  return record?.status === 'active';
+  return core.isCurrentlyValid(record, currentAt);
 }
 
 function shardKey(shard) { return JSON.stringify([shard?.scope ?? null, shard?.project ?? null, shard?.name ?? null]); }
 
-async function readAuthorizedScope(engine, options, startSeq) {
+export async function readAuthorizedScope(engine, options, startSeq, currentAt) {
   const store = engine?.store;
   const retriever = engine?.retriever;
   if (!store || !retriever || typeof retriever.shards !== 'function' || typeof store.readShard !== 'function' || typeof store.peekSeq !== 'function') return {complete:false,reason:'api_missing'};
@@ -109,7 +102,6 @@ async function readAuthorizedScope(engine, options, startSeq) {
   const seenShards = new Set();
   const corpus = [];
   const byId = new Map();
-  const ranked = new Map();
   for (const shard of shards) {
     const key = shardKey(shard);
     if (seenShards.has(key)) return {complete:false,reason:'duplicate_shard'};
@@ -118,7 +110,7 @@ async function readAuthorizedScope(engine, options, startSeq) {
     if (!batch || !Array.isArray(batch.records) || !Array.isArray(batch.errors) || batch.errors.length) return {complete:false,reason:'shard_read_error',errors:batch?.errors?.length ?? null};
     for (const record of batch.records) {
       if (!recordInShard(record, shard)) return {complete:false,reason:'shard_identity'};
-      const eligible = eligibleDefault(record, options);
+      const eligible = eligibleDefault(record, options, currentAt);
       if (eligible === null) return {complete:false,reason:'unsupported_options'};
       if (!eligible) continue;
       const id = text(record.id);
@@ -137,7 +129,9 @@ async function readAuthorizedScope(engine, options, startSeq) {
     if (!Array.isArray(shared)) return {complete:false,reason:'shared_read_error'};
     for (const record of shared) {
       if (record?.scope !== 'shared') return {complete:false,reason:'shared_identity'};
-      if (record?.status !== 'active') continue;
+      const eligible = eligibleDefault(record, options, currentAt);
+      if (eligible === null) return {complete:false,reason:'unsupported_options'};
+      if (!eligible) continue;
       const id = text(record.id);
       if (!id || byId.has(id)) return {complete:false,reason:'duplicate_shared_record'};
       if (wireBytes(text(record.content)) > MAX_RECORD_BYTES) return {complete:false,reason:'shared_record_oversize'};
@@ -186,7 +180,9 @@ export async function mainAbstain({engine,state,options,result,wire}) {
     const before = beginStamp(engine);
     const startSeq = await guard.startSeq;
     if (!sameStamp(guard.stamp, before)) return fallback(wire);
-    const scope = await readAuthorizedScope(engine, options, startSeq);
+    const currentAt = result?.currentAt;
+    if (!Number.isFinite(currentAt) || typeof core.isCurrentlyValid !== 'function') return fallback(wire);
+    const scope = await readAuthorizedScope(engine, options, startSeq, currentAt);
     if (!scope.complete) return fallback(wire);
     const fullNotes = notes.map(hit => scope.byId.get(hit.id)).filter(Boolean);
     if (fullNotes.length !== notes.length || fullNotes.some(x => x.complete !== true)) return fallback(wire);

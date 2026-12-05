@@ -63,7 +63,8 @@ export async function apply(ctx, config) {
     if (config?.sourceBridge === true) {
         const loadedCore=await import('@harnmem/core');
         if(typeof loadedCore.assertSourceAdapterVersion!=='function')throw Error('incompatible source core');
-        await loadedCore.assertSourceAdapterVersion("0.4.55-r2r3.15");
+        const {default: manifest} = await import('../package.json', {with:{type:'json'}});
+        await loadedCore.assertSourceAdapterVersion(manifest.dependencies['@harnmem/core']);
         const { registerSourceTools } = await import('./source-tools.js');
         const host = ctx.get?.('harnmemSourceHost');
         const opts=resolveSettings(config);
@@ -100,6 +101,7 @@ export async function apply(ctx, config) {
     }, ctx.logger);
     const sessions = new SessionManager(ctx, settings, log);
     const rawLayer = mountRawLayer(ctx, sessions, log);
+    sessions.rawLayer=rawLayer;
     // Independent, pure hook: flushes the digest bound counters to audit. It
     // registers no engine/scheduler state and touches no injected text, so a
     // failure here can never affect injection or extraction.
@@ -208,16 +210,18 @@ export async function apply(ctx, config) {
         try {
             if (event?.type==='user/message' && event.data?.source?.kind==='user') state.lastActive=Date.now();
             sessions.onSessionEvent(state, event);
+            if(event?.type==='turn/end')sessions.onTurnEnd(state);
+            if(event?.type==='compaction/start')void sessions.extract(state,'compaction_start');
         }
         catch (err) {
             log.warn("session.eventFailed", { error: err instanceof Error ? err.message : String(err) });
         }
     });
-    on("turn/end", (...args) => {
-        const agent = extractAgent(args[0]);
-        const state = agent ? sessions.forAgent(agent) : undefined;
-        if (state)
-            sessions.onTurnEnd(state);
+    on('tools/pre-execute',async(exec,next)=>{
+        const gate=await next();
+        const state=exec.name==='compress' && sessions.forAgent(exec.agent);
+        if(state && gate?.kind==='allow')await sessions.beforeCompress(state);
+        return gate;
     });
     on("agent/disposed", (...args) => {
         const agent = extractAgent(args[0]);
@@ -241,7 +245,7 @@ export async function apply(ctx, config) {
     });
     // --- tools (08 §5): failure degrades to injection-only --------------------
     try {
-        await registerTools({ ctx, sessions, log, rawLayer, evidencePolicy: settings, toolPrefix: settings.toolPrefix, searchContentBudget: settings.searchContentBudget, searchFirstContentLimit: settings.searchFirstContentLimit, searchFold: settings.searchFold, mainAbstain: settings.mainAbstain });
+        await registerTools({ ctx, sessions, log, rawLayer, evidencePolicy: settings, toolPrefix: settings.toolPrefix, searchContentBudget: settings.searchContentBudget, searchFirstContentLimit: settings.searchFirstContentLimit, searchFold: settings.searchFold, mainAbstain: settings.mainAbstain, rawFallbackMinNotes: settings.rawFallbackMinNotes, rawFallbackMinScore: settings.rawFallbackMinScore, rawFallbackMaxPercent: settings.rawFallbackMaxPercent });
     }
     catch (err) {
         log.warn("tools.setupFailed", { error: errorMessage(err) });
@@ -256,6 +260,7 @@ export async function apply(ctx, config) {
     try {
         ctx.effect?.(function* cleanup() {
             yield async () => {
+                sessions.unloading = true;
                 try {
                     await disposePanelApi();
                 }
