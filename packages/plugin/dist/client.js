@@ -748,7 +748,16 @@ window.__ModuleLoader__.load({
 			return options;
 		}
 		/** Home snapshot: totals, project, budgets, index health, shards, projects. */
-		function OverviewView({ t, overview, onOpenShard, onOpenIndex, onOpenContext }) {
+		function OverviewView({ t, overview, onOpenShard, onOpenIndex, onOpenContext, onDreamUndo }) {
+            const [undoNotice,setUndoNotice]=(0, react.useState)(null);
+            const [undoBusy,setUndoBusy]=(0, react.useState)(false);
+            async function undoDream(batch,key){
+                if(undoBusy)return;
+                setUndoBusy(true);setUndoNotice(null);
+                try { await onDreamUndo(batch,key); setUndoNotice('撤回完成'); overview.reload(); }
+                catch(error){setUndoNotice(error.message || '撤回失败');}
+                finally{setUndoBusy(false);}
+            }
 			const data = overview.data;
 			if (overview.status === "loading") return /* @__PURE__ */ (0, react_jsx_runtime.jsx)(LoadingState, { label: t("loading") });
 			if (overview.status === "error") return /* @__PURE__ */ (0, react_jsx_runtime.jsx)(ErrorState, {
@@ -761,7 +770,8 @@ window.__ModuleLoader__.load({
 				title: t("empty"),
 				hint: t("noProject")
 			});
-			const totals = data.totals;
+			const dream = data.dream;
+            const totals = data.totals;
 			const budget = data.budget;
 			const context = data.context;
 			const index = data.index;
@@ -771,7 +781,24 @@ window.__ModuleLoader__.load({
 			const indexBytes = indexFiles.reduce((sum, file) => sum + (file.bytes ?? 0), 0);
 			return /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
 				className: "dshh-overview",
-				children: [
+                children: [dream && (0, react_jsx_runtime.jsx)(Section,{title:"梦境 / Dream",children:
+                    (()=>{
+                      const labels={pending:'待运行',idle:'空闲',running:'运行中',done:'完成',partial_done:'部分完成',failed:'失败',no_candidates:'无待处理项',blocked:'受阻'};
+                      const last=value=>value?new Date(value).toLocaleString('zh-CN'):'尚未运行';
+                      return ['机械梦 '+(labels[dream.mechanical]??'未知')+'，上次成功 '+last(dream.lastSuccess?.mechanical),
+                        '语义梦 '+(dream.semanticMessage??labels[dream.judgment]??'未知')+'，上次成功 '+last(dream.lastSuccess?.judgment),
+                        '隔离 '+(dream.quarantinedCount??0)+' 项','错误 '+(dream.error??'无')].join(' · ');
+                    })()}),
+                    (dream?.undoEntries?.length>0 || dream?.reports?.length>0) && onDreamUndo && (0, react_jsx_runtime.jsxs)(Section,{title:'梦后日报 · 撤回',children:[
+                        undoNotice && (0, react_jsx_runtime.jsx)('div',{role:'status',children:undoNotice}),
+                        ...(dream.reports??[]).map(report=>(0,react_jsx_runtime.jsx)('p',{children:report.rows.map(row=>row.key+' '+({pending:'待提交',committed:'已提交',undone:'已撤回',conflict_stale:'冲突',circuit_open:'已熔断',failed:'失败',unselected:'未选'}[row.status]??row.status)).join('，')},report.batch)),
+                        ...Array.from(new Set((dream.undoEntries??[]).map(entry=>entry.batch))).map(batch=>(0, react_jsx_runtime.jsxs)('div',{
+                            children:[(0, react_jsx_runtime.jsx)('button',{type:'button',disabled:undoBusy,onClick:()=>undoDream(batch),children:'撤回整批 '+batch}),
+                                ...dream.undoEntries.filter(entry=>entry.batch===batch).map(({key})=>(0, react_jsx_runtime.jsx)('button',{
+                                    type:'button',disabled:undoBusy,onClick:()=>undoDream(batch,key),children:'撤回 '+key
+                                },key))]
+                        },batch))
+                    ]}),
 					/* @__PURE__ */ (0, react_jsx_runtime.jsx)(Section, {
 						title: t("totals"),
 						children: /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(StatGrid, { children: [
@@ -1765,7 +1792,8 @@ window.__ModuleLoader__.load({
 					onOpenShard: openShard,
 					onOpenMemory: openMemory,
 					onOpenIndex: () => selectTab("index"),
-					onOpenContext: () => selectTab("context")
+					onOpenContext: () => selectTab("context"),
+                    onDreamUndo: (batch,key)=>face.request("dream.undo",{}, {batch,key})
 				});
 			})();
 			return /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
@@ -1841,7 +1869,7 @@ window.__ModuleLoader__.load({
 		*   the host falls back to its most recent session when omitted.
 		*/
 		function createFace(getCwd) {
-			async function request(route, query = {}) {
+			async function request(route, query = {}, input) {
 				const base = typeof window !== "undefined" && window.location ? window.location.origin : "http://localhost";
 				const url = new URL(`/api/harnmem/${route}`, base);
 				const cwd = route === "projects.all" ? void 0 : getCwd();
@@ -1849,7 +1877,9 @@ window.__ModuleLoader__.load({
 				for (const [key, value] of Object.entries(query)) if (value !== void 0 && value !== "") url.searchParams.set(key, String(value));
 				let response;
 				try {
-					response = await fetch(url.toString(), { headers: { accept: "application/json" } });
+					response = await fetch(url.toString(), input===undefined ? {headers:{accept:'application/json'}} : {
+                        method:'POST',headers:{accept:'application/json','content-type':'application/json','x-harnmem-action':'dream-undo'},body:JSON.stringify(input)
+                    });
 				} catch (error) {
 					throw new MemoryApiError(error instanceof Error ? error.message : String(error));
 				}

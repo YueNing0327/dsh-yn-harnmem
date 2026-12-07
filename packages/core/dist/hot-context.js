@@ -4,59 +4,86 @@
  * Harnesses assemble the prompt before the adapter's async session bootstrap
  * has finished, so a snapshot built from the engine can still be empty on the
  * very first turn. This module renders the same injected block directly from
- * the persisted index files with `node:fs` synchronous calls, which makes
- * injection available immediately after process start. It is a read-only
- * fallback: the async engine path stays authoritative once ready.
+ * the committed Markdown source files with `node:fs` synchronous calls, never
+ * trusting legacy derived `index/<shard>.json` files for ID enumeration or
+ * metadata. It is a read-only fallback: the async engine path stays
+ * authoritative once ready.
  *
  * The layout itself is shared with `Retriever.buildContext` through
  * `layoutHotContext`, so both paths produce byte-identical blocks.
  */
-import { parseIndexCache, committedView } from './committed-view.js';
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { committedView } from './committed-view.js';
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { budgetOf, retrievalOf } from "./config.js";
-import { parseFrontmatter, recordFromFrontmatter, recordFileName } from "./frontmatter.js";
+import { parseFrontmatter, parseStoredRecord } from "./frontmatter.js";
+import { poolOf } from "./pool.js";
 import { normalizePathKey } from "./project.js";
+import { redactFields } from "./record-policy.js";
 import { layoutHotContext, renderContextText, contextFooter } from "./retrieval.js";
 import { sharedRecords } from './shared-layer.js';
-const indexCache = new Map();
 function readJsonSync(path) {
     return JSON.parse(readFileSync(path, "utf8"));
 }
-function statSignature(path) {
+/** Enumerate committed Markdown records directly for one authorized shard. */
+function readShardRecordsSync(dir, shard, view) {
+    let files;
     try {
-        const stat = statSync(path);
-        return { mtimeMs: stat.mtimeMs, size: stat.size };
+        files = view.names(dir).filter((file) => file.endsWith(".md") && file !== "MEMORY.md").sort();
     }
-    catch {
-        return null;
-    }
-}
-/** Read one persisted shard index, cached by (mtime, size). */
-function readShardDocs(file,view) {
-    if(view.active) return parseIndexCache(view.optional(file))?.docs ?? [];
-    const signature = statSignature(file);
-    if (!signature)
-        return [];
-    const cached = indexCache.get(file);
-    if (cached && cached.mtimeMs === signature.mtimeMs && cached.size === signature.size)
-        return cached.docs;
-    try {
-        const parsed = readJsonSync(file);
-        if (!parsed || !Array.isArray(parsed.docs))
+    catch (err) {
+        if (err?.code === "ENOENT")
             return [];
-        const docs = parsed.docs.filter((doc) => {
-            if (typeof doc !== "object" || doc === null)
-                return false;
-            const candidate = doc;
-            return typeof candidate.id === "string" && typeof candidate.title === "string" && typeof candidate.status === "string";
-        });
-        indexCache.set(file, { ...signature, docs });
-        return docs;
-    }
-    catch {
         return [];
     }
+    const expectedScope = shard === "user" ? "user" : "project";
+    const records = [];
+    for (const file of files) {
+        try {
+            const {record} = parseStoredRecord(view.bytes(join(dir,file)),file.slice(0,-3));
+            if (record.scope !== expectedScope)
+                continue;
+            if (expectedScope === "project" && record.project !== shard)
+                continue;
+            records.push(record);
+        }
+        catch {
+            /* Unknown or unreadable source is not safe to render. */
+        }
+    }
+    records.sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
+    return records.map((sourceRecord) => {
+        const record = redactFields(sourceRecord);
+        return {
+            id: record.id,
+            shard,
+            scope: record.scope,
+            project: record.project,
+            title: record.title,
+            description: record.description,
+            aliases: record.aliases ?? [],
+            triggers: record.triggers ?? [],
+            type: record.type,
+            tags: record.tags,
+            entities: record.entities,
+            status: record.status,
+            supersededBy: record.supersededBy,
+            importance: record.importance,
+            confidence: record.confidence,
+            pool: poolOf(record),
+            pinned: record.pinned,
+            sensitive: sourceRecord.sensitive === true ? true : record.sensitive,
+            created: record.created,
+            updated: record.updated,
+            ...(Number.isFinite(record.contentCommittedAt) ? { contentCommittedAt: record.contentCommittedAt } : {}),
+            ...(Number.isFinite(record.retiredAt) ? { retiredAt: record.retiredAt } : {}),
+            lastUsed: record.lastUsed ?? 0,
+            usedCount: record.usedCount,
+            validFrom: record.validFrom,
+            validTo: record.validTo,
+            links: record.links,
+        };
+    });
 }
 /** Resolve the project id whose recorded path best contains `cwd`. */
 function resolveProjectId(home, cwd) {
@@ -164,15 +191,7 @@ export function readColdInputs(options) {
     const docs = [];
     for (const shard of shards) {
         const dir = shard === 'user' ? join(home, 'memories', 'user') : join(home, 'memories', 'projects', shard);
-        // An old cache omits the flag; even a new one may predate a metadata-only edit.
-        for (const doc of readShardDocs(join(home, 'index', shard + '.json'),view)) {
-            try {
-                const parsed = parseFrontmatter(view.text(join(dir,recordFileName(doc.id))));
-                if (parsed.noFrontmatter || parsed.errors.length) continue;
-                const record = recordFromFrontmatter(parsed.data, parsed.body, doc.id, 0);
-                if (record.id === doc.id) docs.push({...doc, pool:record.pool, tags:record.tags, status:record.status, validFrom:record.validFrom, validTo:record.validTo, sensitive: doc.sensitive === true || record.sensitive === true ? true : record.sensitive});
-            } catch { /* Unknown source is not safe to render. */ }
-        }
+        docs.push(...readShardRecordsSync(dir, shard, view));
     }
     const digests = [];
     for (const shard of shards)
@@ -195,6 +214,7 @@ function renderColdLayout(options,docs,digests,shards,projectId,now) {
         text,
         ids: layout.ids,
         warnings: layout.warnings,
+        earliestValidTo: layout.earliestValidTo,
         tokensEstimate: layout.hasContent ? layout.tokensEstimate : 0,
         projectId,
         shards,

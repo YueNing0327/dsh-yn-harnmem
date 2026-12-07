@@ -36,11 +36,25 @@ export function noteTiming(home, kind, ms) {
     }
 }
 const rounded = ms => ms == null ? null : Math.round(ms * 100) / 100;
+export function noteDreamRead(home, kind) {
+    const row=rowFor(home);
+    row[kind]=(row[kind]??0)+1;
+}
+export function noteDreamPublication(home, ms, sourceBytes, historyBytes) {
+    const row=rowFor(home);
+    row.publications??=[];row.publications.push(ms);
+    if(row.publications.length>WINDOW)row.publications.shift();
+    row.sourceBytes=sourceBytes;row.historyBytes=historyBytes;
+}
 export function timingSnapshot(home) {
     const row = homes.get(keyOf(home));
     const search = (row?.search ?? []).slice().sort((a, b) => a - b);
     const percentile = p => rounded(search[Math.ceil(search.length * p) - 1]);
     return {
+        dreamCanary:{reads:row?.dreamReads??0,retried:row?.dreamRetried??0,exhausted:row?.dreamExhausted??0,
+            retryRate:row?.dreamReads?(row.dreamRetried??0)/row.dreamReads:null,
+            persistentCollisionRate:row?.dreamReads?(row.dreamExhausted??0)/row.dreamReads:null,
+            publicationMs:(row?.publications??[]).slice(),sourceFileGrowthBytes:row?.sourceBytes??null,historyFileGrowthBytes:row?.historyBytes??null},
         searchSamples: search.length,
         indexRebuilds: row?.rebuilds ?? 0,
         searchP50Ms: percentile(0.50),

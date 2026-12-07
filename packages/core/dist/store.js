@@ -13,9 +13,10 @@
  */
 import { promises as fs } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { parseFrontmatter, recordFromFrontmatter, recordFileName, serializeRecord } from "./frontmatter.js";
-import { atomicWriteFile, ensureDir, normalizeNewlines, pathExists, readJson, readTextIfExists, writeJson } from "./util.js";
+import { parseFrontmatter, parseStoredRecord, recordFileName, serializeRecord, indexLine } from "./frontmatter.js";
+import { atomicWriteFile, ensureDir, pathExists, readJson, readTextIfExists, writeJson } from "./util.js";
 import { committedView } from './committed-view.js';
+import { parseEnumeratedRecord, recordErrorId, recordReadError, resolveInventory } from './record-diagnostics.js';
 import { cacheFiles, objectFile, readObject, readSnapshot } from './migration-store.js';
 import { exclusive } from './home-lock.js';
 import {redactFields} from './record-policy.js';
@@ -127,44 +128,34 @@ export class Store {
             if (reportReadFailures && err.code !== "ENOENT") throw err;
             return { shard, records, errors };
         }
+        const entries = [];
         for (const file of files) {
             if (!file.endsWith(".md") || file === "MEMORY.md")
                 continue;
             const full = join(dir, file);
+            let raw;
             try {
-                const raw = source ? source.bytes.get(file).toString('utf8') : view.text(full);
-                const parsed = parseFrontmatter(raw);
-                if (parsed.noFrontmatter) {
-                    // A truncated/corrupt file must not resurrect as a zero-time
-                    // "(untitled)" active record; surface it as a read error instead.
-                    errors.push({ file: full, message: "missing frontmatter; record skipped" });
-                    continue;
-                }
-                const fallbackId = basename(file, ".md");
-                const record = recordFromFrontmatter(parsed.data, parsed.body, fallbackId, 0);
-                record.id = record.id || fallbackId;
-                if (parsed.errors.length > 0)
-                    errors.push({ file: full, message: parsed.errors.join("; ") });
-                Object.defineProperty(record,'bodyHash',{value:sha256Hex(parsed.body).slice(0,16)});
-                records.push(record);
+                raw = source ? source.bytes.get(file) : view.bytes(full);
+                const {record,body}=parseEnumeratedRecord(raw,basename(file,'.md'));
+                Object.defineProperty(record,'bodyHash',{value:sha256Hex(body).slice(0,16)});
+                entries.push({ name: file, file: full, record });
             }
             catch (error) {
-                errors.push({ file: full, message: error.message, ...(reportReadFailures && error.code ? {code: error.code} : {}) });
+                const malformed = raw && ['INVALID_HEADER','INVALID_SOURCE'].includes(error.code);
+                const text = malformed ? raw.toString('utf8') : undefined;
+                errors.push(reportReadFailures
+                    ? recordReadError(full, file, error.message, malformed ? recordErrorId(text, parseFrontmatter(text)) : undefined, malformed ? undefined : error.code ?? 'READ_FAILED')
+                    : { file: full, message: error.message });
             }
         }
-        records.sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
-        return { shard, records, errors };
+        const inventory = resolveInventory(entries, errors);
+        inventory.records.sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
+        return { shard, ...inventory };
     }
     async readRecord(shard, id, strict = false) {
         const file = this.recordPath(shard, id);
         try {
-            const raw = committedView(this).text(file);
-            const parsed = parseFrontmatter(raw);
-            if (strict && (parsed.noFrontmatter || parsed.errors.length))
-                throw Error(file + ': ' + (parsed.errors.join('; ') || 'missing frontmatter'));
-            const record = recordFromFrontmatter(parsed.data, parsed.body, id, 0);
-            record.id = record.id || id;
-            return record;
+            return parseStoredRecord(committedView(this).bytes(file),id).record;
         }
         catch (err) {
             if (strict && err.code !== "ENOENT") throw err;
@@ -186,10 +177,11 @@ export class Store {
     }
     async _writeRecord(shard, record) {
         if(this.readOnly) throw Error('HarnMem is read-only');
+        const raw = serializeRecord(record);
         await ensureDir(this.shardDir(shard));
-        await atomicWriteFile(this.recordPath(shard, record.id), serializeRecord(record));
-        await this.upsertIndexLine(shard, record);
+        await atomicWriteFile(this.recordPath(shard, record.id), raw);
         await this.bumpSeq(shard.name);
+        await this.repairIndexFile(shard);
     }
     /** Bulk write (import/migration): files first, index once, seq once. */
     async writeRecordsBulk(shard, records) {
@@ -200,49 +192,19 @@ export class Store {
         if(this.readOnly) throw Error('HarnMem is read-only');
         if (records.length === 0)
             return;
+        const encoded = new Map(records.map(record=>[record,serializeRecord(record)]));
         await ensureDir(this.shardDir(shard));
         const CONCURRENCY = 32;
         for (let i = 0; i < records.length; i += CONCURRENCY) {
             const batch = records.slice(i, i + CONCURRENCY);
-            await Promise.all(batch.map((record) => atomicWriteFile(this.recordPath(shard, record.id), serializeRecord(record))));
+            await Promise.all(batch.map((record) => atomicWriteFile(this.recordPath(shard, record.id), encoded.get(record))));
         }
-        await this.rebuildIndexFile(shard);
         await this.bumpSeq(shard.name);
+        await this.repairIndexFile(shard);
     }
-    /** Update MEMORY.md one line at a time (index is derived, safe to rebuild). */
-    async upsertIndexLine(shard, record) {
-        if(this.readOnly) throw Error('HarnMem is read-only');
-        return this.exclusive(() => this._upsertIndexLine(shard, record));
-    }
-    async _upsertIndexLine(shard, record) {
-        if(this.readOnly) throw Error('HarnMem is read-only');
-        const file = this.indexFile(shard);
-        let lines = [];
-        try {
-            const raw = await fs.readFile(file, "utf8");
-            lines = normalizeNewlines(raw).split("\n");
-        }
-        catch {
-            lines = ["# Memory Index", "", "<!-- derived file, regenerated by `harnmem doctor --rebuild-index`; do not edit by hand -->", ""];
-        }
-        const { indexLine } = await import("./frontmatter.js");
-        const line = indexLine(record);
-        const needle = `(${recordFileName(record.id)})`;
-        const idx = lines.findIndex((l) => l.includes(needle));
-        if (idx >= 0) {
-            if (record.status === "dropped" || record.status === "archived")
-                lines.splice(idx, 1);
-            else
-                lines[idx] = line;
-        }
-        else if (record.status === "active") {
-            const headerEnd = Math.max(0, lines.findIndex((l) => l.startsWith("<!--")) + 1);
-            lines.splice(headerEnd, 0, line);
-        }
-        else {
-            return;
-        }
-        await atomicWriteFile(file, `${lines.join("\n").replace(/\n+$/, "")}\n`);
+    async repairIndexFile(shard) {
+        // Projection failures cannot turn a committed mutation into a failed write.
+        return this.rebuildIndexFile(shard).catch(() => null);
     }
     /** Move a record file to trash (soft delete for `forget`). */
     async moveToTrash(shard, record, now) {
@@ -261,8 +223,8 @@ export class Store {
             await fs.copyFile(src, dest);
             await fs.unlink(src);
         }
-        await this.upsertIndexLine(shard, { ...record, status: "dropped" });
         await this.bumpSeq(shard.name);
+        await this.repairIndexFile(shard);
         return dest;
     }
     /** Read recoverable records without adding them to active shard files or search terms. */
@@ -273,13 +235,16 @@ export class Store {
         const rows = [];
         for (const entry of entries) {
             if (!entry.isFile() || !/^\d{8}-.+\.md$/u.test(entry.name)) continue;
-            const raw = await readTextIfExists(join(this.trashDir, entry.name));
+            const raw = await fs.readFile(join(this.trashDir,entry.name)).catch(error=>{
+                if(error.code==='ENOENT')return null;
+                throw error;
+            });
             if (raw === null) continue;
-            const parsed = parseFrontmatter(raw);
-            if (parsed.noFrontmatter || parsed.errors.length) continue;
-            const record = recordFromFrontmatter(parsed.data, parsed.body, entry.name.slice(9, -3), 0);
+            let record;
+            try { ({record} = parseStoredRecord(raw,entry.name.slice(9,-3))); }
+            catch { continue; }
             record.status = 'dropped';
-            rows.push({ record, bytes: Buffer.byteLength(raw) });
+            rows.push({ record, bytes: raw.length });
         }
         return rows;
     }
@@ -380,121 +345,40 @@ export class Store {
             usage.set(id, update);
         await writeJson(this.path("state", "usage.json"), Object.fromEntries(usage));
     }
-    /**
-     * Session journal entry (only what extraction needs).
-     *
-     * Idempotent per message: re-persisting a snapshot that already covers
-     * messages from an earlier process (the adapter rehydrates its digest from
-     * this journal) appends only the lines that are not already present.
-     */
+    /** Replace the bounded, redactable projection. Its previous bytes are never an input. */
     async appendSession(input) {
-        if(this.readOnly) throw Error('HarnMem is read-only');
-        return this.exclusive(() => this._appendSession(input));
-    }
-    async _appendSession(input) {
-        if(this.readOnly) throw Error('HarnMem is read-only');
-        const date = input.date ?? dayStamp(Date.now());
-        const dir = this.path("sessions", date);
-        await ensureDir(dir);
-        const file = join(dir, `${input.harness}_${sanitizeFilePart(input.sessionId)}.jsonl`);
-        const existing = (await pathExists(file)) ? await fs.readFile(file, "utf8") : "";
-        const seen = new Set();
-        for (const rawLine of existing.split(/\r?\n/)) {
-            // Tolerate a UTF-8 BOM from hand-edited / PowerShell-written journals.
-            const line = rawLine.replace(/^\uFEFF/, "");
-            if (!line.trim())
-                continue;
-            try {
-                const parsed = JSON.parse(line);
-                if (parsed.role && typeof parsed.text === "string") {
-                    seen.add(journalKey(parsed.ts, parsed.role, parsed.text, parsed.seq));
-                }
+        if (this.readOnly) throw Error('HarnMem is read-only');
+        return this.exclusive(async () => {
+            if (!Array.isArray(input.messages)) throw Error('invalid transcript projection');
+            const dir = this.path('sessions');
+            const file = join(dir, sha256Hex(JSON.stringify([input.harness, input.sessionId]))+'.jsonl');
+            const seen = new Set(), rows = [];
+            for (const m of input.messages) {
+                if (!['user','assistant','tool','system'].includes(m.role) || typeof m.text !== 'string' || !m.text.trim()) continue;
+                const ts = Number.isFinite(m.ts) ? m.ts : undefined;
+                const seq = Number.isSafeInteger(m.seq) && m.seq >= 0 ? m.seq : undefined;
+                const text = redactFields(m.text).slice(0, 4096);
+                const key = journalKey(ts, m.role, text, seq);
+                if (seen.has(key)) continue;
+                seen.add(key);
+                rows.push(JSON.stringify({ts, seq, role:m.role, text}));
             }
-            catch {
-                // Ignore malformed journal lines; new messages are still appended.
-            }
-        }
-        const fresh = [];
-        for (const m of input.messages) {
-            const ts = m.ts ?? Date.now();
-            const safeText = redactFields(m.text);
-            const key = journalKey(ts, m.role, safeText, m.seq);
-            if (seen.has(key))
-                continue;
-            seen.add(key);
-            fresh.push(JSON.stringify(redactFields({ ts, seq: m.seq, role: m.role, text: safeText.slice(0, 4096), cwd: input.cwd })));
-        }
-        if (fresh.length === 0)
-            return;
-        await atomicWriteFile(file, `${existing}${fresh.join("\n")}\n`);
+            const rendered = rows.length ? rows.slice(-200).join('\n')+'\n' : '';
+            if (await readTextIfExists(file).catch(() => null) === rendered) return;
+            await ensureDir(dir);
+            await atomicWriteFile(file, rendered);
+        });
     }
-    /**
-     * Read one session's persisted journal across day directories, oldest first,
-     * deduplicated and bounded to the last 200 messages.
-     *
-     * DSH resumes a session in a new process without replaying earlier events, so
-     * an adapter that only kept a process-local digest would always hit the
-     * `too_few_messages` gate at the next quit. Adapters use this to rehydrate.
-     */
+    /** Read through the authorized raw adapter; neither legacy nor current projections are fallbacks. */
     async readSessionTranscript(harness, sessionId, source) {
-        if (harness === 'dsh') {
-            // A missing archive is not permission to read the old text journal.
-            if (!source || source.sessionId !== sessionId) return [];
-            const raw = await source.readRaw();
-            // null alone means authorized, but incomplete/absent. [] is final.
-            return raw === null ? await source.readDsh() : raw;
+        if (!source || source.sessionId !== sessionId || typeof source.readRaw !== 'function') return [];
+        const raw = await source.readRaw();
+        // null alone requests the configured authorized host fallback; [] is final.
+        const messages = raw === null ? await source.readDsh?.() ?? [] : raw;
+        if (!this.readOnly && Array.isArray(messages) && messages.length) {
+            await this.appendSession({harness,sessionId,messages}).catch(() => {});
         }
-        const root = this.path("sessions");
-        let dates = [];
-        try {
-            dates = (await fs.readdir(root)).filter((name) => /^\d{8}$/.test(name)).sort();
-        }
-        catch {
-            return [];
-        }
-        const file = `${harness}_${sanitizeFilePart(sessionId)}.jsonl`;
-        const seen = new Set();
-        const out = [];
-        for (const date of dates) {
-            const path = join(root, date, file);
-            if (!(await pathExists(path)))
-                continue;
-            let raw = "";
-            try {
-                raw = await fs.readFile(path, "utf8");
-            }
-            catch {
-                continue;
-            }
-            for (const rawLine of raw.split(/\r?\n/)) {
-                // Tolerate a UTF-8 BOM from hand-edited / PowerShell-written journals.
-                const line = rawLine.replace(/^\uFEFF/, "");
-                if (!line.trim())
-                    continue;
-                try {
-                    const parsed = JSON.parse(line);
-                    if (typeof parsed.text !== "string" || parsed.text.trim() === "")
-                        continue;
-                    const role = parsed.role;
-                    if (role !== "user" && role !== "assistant" && role !== "tool" && role !== "system")
-                        continue;
-                    const key = journalKey(parsed.ts, role, parsed.text, parsed.seq);
-                    if (seen.has(key))
-                        continue;
-                    seen.add(key);
-                    const message = { role, text: parsed.text };
-                    if (Number.isSafeInteger(parsed.seq) && parsed.seq >= 0) message.seq = parsed.seq;
-                    if (typeof parsed.ts === "number")
-                        message.ts = parsed.ts;
-                    out.push(message);
-                }
-                catch {
-                    // Ignore malformed journal lines.
-                }
-            }
-        }
-        out.sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
-        return out.slice(-200);
+        return messages;
     }
     async listDigests(shard) {
         const dir = this.digestDir(shard);
@@ -557,20 +441,12 @@ export class Store {
     }
     async _rebuildIndexFile(shard) {
         if(this.readOnly) throw Error('HarnMem is read-only');
-        const { records } = await this.readShard(shard);
-        const { indexLine } = await import("./frontmatter.js");
-        const active = records
-            .filter((r) => r.status === "active")
-            .sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || b.updated - a.updated || a.id.localeCompare(b.id));
-        const lines = [
-            "# Memory Index",
-            "",
-            "<!-- derived file, regenerated by `harnmem doctor --rebuild-index`; do not edit by hand -->",
-            "",
-            ...active.map((r) => indexLine(r)),
-        ];
-        await atomicWriteFile(this.indexFile(shard), `${lines.join("\n")}\n`);
-        return active.length;
+        const { records } = await this.readShard(shard, true);
+        const rendered = renderMemoryIndex(records);
+        // Previous bytes may avoid a write but never determine the projection.
+        const file = this.indexFile(shard);
+        if (await readTextIfExists(file).catch(() => null) !== rendered.text) await atomicWriteFile(file, rendered.text);
+        return rendered.count;
     }
     async stats() {
         let user = 0;
@@ -607,6 +483,12 @@ export class Store {
             digests,
         };
     }
+}
+export function renderMemoryIndex(records) {
+    const active = records.filter(r => r.status === 'active')
+        .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updated - a.updated || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return {count:active.length, text:['# Memory Index', '',
+        '<!-- derived file, regenerated by HarnMem; do not edit by hand -->', '', ...active.map(indexLine), ''].join('\n')};
 }
 /** File-safe directory/filename component; pure-dot results ("..") collapse to "x". */
 export function sanitizeFilePart(input) {

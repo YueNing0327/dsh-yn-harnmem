@@ -234,17 +234,23 @@ export function decideDedupe(source, candidates, now) {
 /** Merge new input into an existing record, keeping the old id stable. */
 export function mergeIntoRecord(old, input) {
     return {...old, [identity]:validatedProof(input) ?? validatedProof(old),
+        contentCommittedAt: Number.isFinite(old.contentCommittedAt) ? old.contentCommittedAt : (Number.isFinite(old.updated) ? old.updated : old.created),
         evidenceRefs:evidenceRefs([...(old.evidenceRefs ?? []), ...(input.evidenceRefs ?? [])]),
         aliases:aliasesOf([...(old.aliases ?? []), ...(input.aliases ?? [])]),
         sensitive:input.sensitive ? true : old.sensitive};
 }
-/** Apply a supersede transition to the old record. */
+/** Apply a supersede transition to the old record without altering its content revision time. */
 export function supersedeOld(old, newId, now) {
+    const contentCommittedAt = Number.isFinite(old.contentCommittedAt)
+        ? old.contentCommittedAt
+        : (Number.isFinite(old.updated) ? old.updated : old.created);
     return {
         ...old,
         status: "superseded",
         validTo: now,
         supersededBy: newId,
+        contentCommittedAt,
+        retiredAt: now,
         updated: now,
     };
 }

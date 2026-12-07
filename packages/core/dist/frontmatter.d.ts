@@ -21,6 +21,8 @@ export declare function parseYamlSubset(yaml: string): {
 export declare function parseFrontmatter(raw: string): ParsedFrontmatter & {
     errors: string[];
 };
+/** Read and validate persisted record bytes before applying read-side defaults. */
+export declare function parseStoredRecord(raw: Uint8Array, id: string, now?: number): { body: string; record: MemoryRecord };
 /** Serialize a MemoryRecord into a markdown file with canonical frontmatter. */
 export declare function serializeRecord(record: MemoryRecord): string;
 export declare function recordFromFrontmatter(data: Record<string, unknown>, body: string, fallbackId: string, now: number): MemoryRecord;

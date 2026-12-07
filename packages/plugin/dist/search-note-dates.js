@@ -88,3 +88,68 @@ export async function annotateSearchNotes(result, readSources) {
     }
     return results.every((hit, i) => hit === result.results[i]) ? result : {...result, results};
 }
+const DAY_MS = 86400000;
+function localDayBounds(now, startOffset, endOffset = startOffset) {
+    const s = new Date(now);
+    s.setHours(0, 0, 0, 0);
+    s.setDate(s.getDate() + startOffset);
+    const e = new Date(now);
+    e.setHours(23, 59, 59, 999);
+    e.setDate(e.getDate() + endOffset);
+    const days = [];
+    const cur = new Date(s.getTime());
+    while (cur.getTime() <= e.getTime() && days.length < 14) {
+        days.push(`${String(cur.getFullYear()).padStart(4, '0')}-${String(cur.getMonth() + 1).padStart(2, '0')}-${String(cur.getDate()).padStart(2, '0')}`);
+        cur.setDate(cur.getDate() + 1);
+    }
+    return { from: s.getTime(), to: e.getTime(), days };
+}
+/** Resolve relative time expressions in a query against `now` for plugin fusion & raw ranking. */
+export function resolveQueryTimeWindow(query, now) {
+    if (typeof query !== 'string' || !Number.isFinite(now)) return null;
+    const text = query.trim();
+    if (!text) return null;
+    if (/大前天/.test(text)) return { ...localDayBounds(now, -3), kind: 'past' };
+    if (/大后天/.test(text)) return { ...localDayBounds(now, 3), kind: 'future' };
+    if (/前天/.test(text)) return { ...localDayBounds(now, -2), kind: 'past' };
+    if (/后天/.test(text)) return { ...localDayBounds(now, 2), kind: 'future' };
+    if (/昨天|昨日|\byesterday\b/i.test(text)) return { ...localDayBounds(now, -1), kind: 'past' };
+    if (/明天|明日|\btomorrow\b/i.test(text)) return { ...localDayBounds(now, 1), kind: 'future' };
+    if (/今天|今日|\btoday\b/i.test(text)) return { ...localDayBounds(now, 0), kind: 'present' };
+    const wd = /(上上|下下|上|下|本|这)(?:个)?(?:周|星期|礼拜)([一二三四五六日天])/u.exec(text);
+    if (wd) {
+        const week = { 上上: -2, 上: -1, 本: 0, 这: 0, 下: 1, 下下: 2 }[wd[1]];
+        const target = '一二三四五六日天'.indexOf(wd[2]) % 7;
+        const dow = (new Date(now).getDay() + 6) % 7;
+        const delta = week * 7 - dow + target;
+        return { ...localDayBounds(now, delta), kind: delta < 0 ? 'past' : delta > 0 ? 'future' : 'present' };
+    }
+    const dow = (new Date(now).getDay() + 6) % 7;
+    if (/本周|这周|这礼拜|这星期|\bthis week\b/i.test(text)) return { ...localDayBounds(now, -dow, 6 - dow), kind: 'present' };
+    if (/上周|上礼拜|上星期|\blast week\b/i.test(text)) return { ...localDayBounds(now, -dow - 7, -dow - 1), kind: 'past' };
+    if (/下周|下礼拜|下星期|\bnext week\b/i.test(text)) return { ...localDayBounds(now, 7 - dow, 13 - dow), kind: 'future' };
+    if (/快到期|快截止|即将到期|即将截止|\bupcoming\b/i.test(text)) return { ...localDayBounds(now, 0, 14), kind: 'future', soft: true };
+    if (/最近|近期|\brecent(?:ly)?\b/i.test(text)) return { ...localDayBounds(now, -7, 7), kind: 'around', soft: true };
+    return null;
+}
+/** Check if text mentions any calendar day in `win.days` (YYYY-MM-DD / YYYY.MM.DD / M月D日). */
+export function textMatchesWindowDates(text, win, now) {
+    if (typeof text !== 'string' || !text || !win?.days?.length) return false;
+    const targetSet = new Set(win.days);
+    for (const day of win.days) {
+        if (text.includes(day) || text.includes(day.replace(/-/g, '.')) || text.includes(day.replace(/-/g, '/'))) return true;
+    }
+    const refYear = Number.isFinite(now) ? new Date(now).getFullYear() : null;
+    for (const m of text.matchAll(/(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]/gu)) {
+        const y = m[1] ? Number(m[1]) : refYear;
+        if (!y) continue;
+        const iso = `${String(y).padStart(4, '0')}-${String(Number(m[2])).padStart(2, '0')}-${String(Number(m[3])).padStart(2, '0')}`;
+        if (targetSet.has(iso)) return true;
+    }
+    return false;
+}
+export function noteExpiryAffinity(validTo, latest) {
+    if (!Number.isFinite(validTo) || !Number.isFinite(latest) || validTo <= latest) return 0;
+    const daysLeft = (validTo - latest) / DAY_MS;
+    return daysLeft <= 7 ? 0.004 * (1 - daysLeft / 7) : 0;
+}

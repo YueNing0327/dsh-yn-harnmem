@@ -551,16 +551,22 @@ export function createProductionTrust({file, sha256, operatorPublicKey, current,
     };
   }
 
-  function pin(c, inner) {
-    const state = live(records.get(c));
-    if (!state) fail('pin_without_identity');
-    if (!inner || typeof inner.pin !== 'function') fail('pin_unavailable');
-    const snapshot = inner.pin(c);
+  function acceptPin(c, inner, snapshot) {
+    if (!live(records.get(c))) fail('pin_without_identity');
     if (!snapshot) return null;
-    // A snapshot that the publisher's reader does not currently vouch for is not pinned.
-    if (freshness(inner, snapshot) !== true) fail('pin_not_current');
+    if (freshness(inner, snapshot) !== true) return null;
     pins.set(c, snapshot);
     return snapshot;
+  }
+  function pin(c, inner) {
+    if (!live(records.get(c))) fail('pin_without_identity');
+    if (typeof inner?.pin !== 'function') fail('pin_unavailable');
+    pins.delete(c);
+    return acceptPin(c, inner, inner.pin(c));
+  }
+  async function rebuildPin(c, inner) {
+    if (!live(records.get(c))) fail('pin_without_identity');
+    return acceptPin(c, inner, await inner.rebuildPin?.(c));
   }
 
   // Strict freshness: only an explicit synchronous true counts. A missing check, a
@@ -778,6 +784,7 @@ export function createProductionTrust({file, sha256, operatorPublicKey, current,
     context,
     policy,
     pin,
+    rebuildPin,
     history: null,
     canStage: c => live(records.get(c))?.record.principal.stage === true && live(records.get(c))?.record.principal.role === 'maintainer',
     maintainer: c => live(records.get(c))?.record.principal.role === 'maintainer',
@@ -851,6 +858,7 @@ export function createProductionSourceHost({trust, inner, livePolicy, maintenanc
     // the identity grants in the trust document.
     policy: c => trust.policy(c, undefined, live, fresh),
     pin: c => trust.pin(c, inner),
+    ...(typeof inner.rebuildPin === 'function' && typeof trust.rebuildPin === 'function' ? {rebuildPin:c=>trust.rebuildPin(c,inner)} : {}),
     history: (snapshot, at) => (typeof inner.history === 'function' ? inner.history(snapshot, at) : snapshot?.watermarks),
     maintainer: trust.maintainer,
     maintenanceSurface,

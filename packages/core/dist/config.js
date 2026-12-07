@@ -50,8 +50,9 @@ export const DEFAULT_WRITE = {
     skipExtractIfModelWrote: 1,
     minUserMessages: 3,
     minDigestChars: 500,
-    maxPerRun: 6,
+    maxPerRun: 5,
     minConfidence: 0.5,
+    minImportance: 2,
     // A 6,000-char digest through a reasoning model needs well over 12 s; a
     // truncated late response used to be scored as a hard failure. The budget is
     // an upper bound: a call that finishes early is not delayed, and the

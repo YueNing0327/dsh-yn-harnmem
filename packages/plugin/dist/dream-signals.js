@@ -53,16 +53,17 @@ export async function readDreamSignals({home,now}) {
             if(!row || typeof row.kind!=='string' || !Number.isFinite(row.ts)) throw Error('invalid dream audit row');
             if(row.ts < now-DAY || row.ts>now) continue;
             if(row.kind==='hot_coverage') {
-                const missed=new Set(row.missedIds ?? row.eligibleIds.filter(id=>!row.presentedIds.includes(id)));
+                const missed=new Set(row.pinnedDroppedIds ?? []);
                 for(const id of streaks.keys()) if(!missed.has(id)) streaks.delete(id);
                 for(const id of missed) streaks.set(id,(streaks.get(id)??0)+1);
                 continue;
             }
             const ids=Array.isArray(row.ids) ? row.ids : [row.targetId ?? scope];
             const kind=row.kind==='inject' ? 'hot_budget' : row.kind;
+            if(row.kind==='missing_display') continue;
             for(const targetId of ids) signals.push({...row,kind,targetId,scope});
             for(const warning of row.warnings ?? []) {
-                const match=/^(validTo_expired|digest_stale|broken_link|missing_display):\s*(.+)$/.exec(warning);
+                const match=/^(validTo_expired|digest_stale|broken_link):\s*(.+)$/.exec(warning);
                 if(match) signals.push({kind:match[1],targetId:match[2],scope,ts:row.ts});
             }
         }

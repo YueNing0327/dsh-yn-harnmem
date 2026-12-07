@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {resolveQueryTimeWindow,textMatchesWindowDates} from './search-note-dates.js';
 
 const STOP = new Set('a an the and or but if of to in on at for with is are was were be how what when where who why which i you he she it we they my your our their did do does can could please tell me about summarize summary'.split(' '));
 const FRAME = /[我你他她的是了吗呢么怎哪什多少请这那过]/u;
@@ -109,6 +110,7 @@ export function versionOf(row) {
 // The legal time prefix bounds both matching postings and DF/length statistics.
 export function rankSegments(sessions,query,latest,k=30) {
   const intent=intentOf(query),terms=[...intent.words,...[...intent.exact].map(t=>'='+t)];
+  const timeWindow=resolveQueryTimeWindow(query,latest);
   const data=sessions.map(s=>({...s,visible:visibleRows(s.rows,latest)}));
   const matches=new Map(); let count=0,total=0;
   for (const s of data) {
@@ -132,7 +134,14 @@ export function rankSegments(sessions,query,latest,k=30) {
     }
   }
   const role=/助手|你承诺|你答应|\bassistant\b|\byou promised\b/iu.test(query)?'assistant':'user';
-  const sorted=[...byDoc.values()].filter(c=>c.exact||c.topical).map(c=>({...c,score:c.score*(c.row.role===role?1.3:1)}))
+  const temporalMult=c=>{
+    if (!timeWindow) return 1;
+    const slice=c.row.text.slice(c.part.showStart,c.part.showEnd);
+    if (textMatchesWindowDates(slice,timeWindow,latest)) return 1.35;
+    if (timeWindow.kind!=='future'&&Number.isFinite(c.row.ms)&&c.row.ms>=timeWindow.from&&c.row.ms<=timeWindow.to) return 1.25;
+    return 1;
+  };
+  const sorted=[...byDoc.values()].filter(c=>c.exact||c.topical).map(c=>({...c,score:c.score*(c.row.role===role?1.3:1)*temporalMult(c)}))
     .sort((a,b)=>b.exact-a.exact||b.score-a.score||b.row.ms-a.row.ms||a.session.localeCompare(b.session)||a.row.seq-b.row.seq||a.part.start-b.part.start);
   const picked=new Map();
   for (const c of sorted) {

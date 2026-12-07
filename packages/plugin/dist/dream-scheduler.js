@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { lockHome } from '@harnmem/core';
 import { classifySignals, readDreamSignals, symptomKey, evidenceKey } from './dream-signals.js';
-const MINUTE=60_000, DAY=86_400_000, RETRY=[1000,5000,15000,30000];
+const MINUTE=60_000, DAY=86_400_000, RETRY=[MINUTE,5*MINUTE,30*MINUTE,120*MINUTE];
 const localDay = d => [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');
 function shift(day,n) { const d=new Date(day+'T12:00:00'); d.setDate(d.getDate()+n); return localDay(d); }
 export function calendar(now,time='23:00') {
@@ -37,7 +37,7 @@ async function load(file) {
     try { row=JSON.parse(await fs.readFile(file,'utf8')); } catch(e) { if(e.code==='ENOENT') return blank(); throw e; }
     // This file is exclusively v2. Legacy session-delivery state is never imported.
     if(row.version!==2 || !row.runs || !row.seen || !row.evidence || !row.days || !row.last) throw Error('invalid dream ledger v2; explicit migration required');
-    for(const r of Object.values(row.runs)) if(r && (!['pending','running','done','failed'].includes(r.status) || !Number.isInteger(r.attempts) || r.attempts<0 || r.attempts>5 || !Array.isArray(r.items) || r.items.length>20)) throw Error('invalid dream run');
+    for(const r of Object.values(row.runs)) if(r && (!['pending','running','done','partial_done','failed'].includes(r.status) || !Number.isInteger(r.attempts) || r.attempts<0 || r.attempts>5 || !Array.isArray(r.items) || r.items.length>20)) throw Error('invalid dream run');
     return row;
 }
 function pidAlive(pid) {
@@ -66,7 +66,7 @@ export class DreamScheduler {
         clearTimeout(this.timer);
         if(this.busy) return;
         this.busy=this.tick().then(ms=>{ this.infraFailures=0; return ms; }).catch(e=>{
-            this.manager.log?.error('dream.schedulerFailed',{error:e.message});
+            this.manager.log?.error('dream.schedulerFailed',{code:'SCHEDULER_FAILED'});
             this.infraFailures=(this.infraFailures??0)+1;
             return RETRY[Math.min(this.infraFailures-1,RETRY.length-1)];
         }).then(ms=>{
@@ -143,31 +143,53 @@ export class DreamScheduler {
                 r.status=r.attempts>=5?'failed':'pending'; r.error='expired lease after owner exit'; r.retryAt=now;
             }
             const candidates=classifySignals(signals,ledger,now,this.options.debtThreshold,this.missingDisplayThreshold);
+            // Retry eligible reports in least-recently-reported order. Keep history
+            // only for live mechanical symptoms, separate from the repair watermark.
+            const mechanicalReports=ledger.mechanicalReports;
+            if(mechanicalReports){
+                const eligible=new Set(candidates.mechanical.map(symptomKey));
+                for(const key of Object.keys(mechanicalReports)) if(!eligible.has(key)) delete mechanicalReports[key];
+            }
             // One fallback for the latest due date; never replay every missed day.
             const fallback=(!ledger.fallbackThrough || ledger.fallbackThrough<day);
+            if(!this.reconciled && this.options.reconcile){await this.options.reconcile(ledger);await save(this.file,ledger);this.reconciled=true;}
+            ledger.parked??=[];
+            const legacyJudgment=ledger.runs.judgment;
+            if(legacyJudgment?.status==='done' && Array.isArray(legacyJudgment.items) && !legacyJudgment.items.length){
+                ledger.scan??={at:legacyJudgment.finishedAt??legacyJudgment.createdAt??now,status:'no_candidates'};
+                ledger.runs.judgment=null;
+            }
+            if(!candidates.judgment.length && ledger.scan?.status==='candidates_blocked') ledger.scan={at:now,status:'no_candidates'};
+            if(fallback && !candidates.judgment.length && this.idle(now,'judgment')){
+                ledger.scan={at:now,status:'no_candidates'};ledger.fallbackThrough=day;
+            }
             let chosen;
             for(const lane of ['mechanical','judgment']) {
                 let run=ledger.runs[lane];
-                if(run?.status==='failed' && lane==='judgment' && run.error==='dream reviewer unavailable or no candidate selected') {
-                    const previous=new Set(run.items.map(evidenceKey));
-                    const fresh=candidates.judgment.filter(item=>!previous.has(evidenceKey(item)));
-                    // A runtime run id binds its exact items. Keep the deferred batch intact.
-                    if(fresh.length) {
-                        const deferred=run;
-                        run={id:'dream-'+randomUUID(),lane,status:'pending',attempts:0,items:fresh.slice(0,20),day:today,reason:'symptoms',createdAt:now,serviceRetry:true,deferredBatch:deferred};
-                        ledger.runs[lane]=run;
-                    } else {run.status='pending';run.attempts=0;run.retryAt=now+MINUTE;run.serviceRetry=true;}
+                if(run?.status==='failed'){
+                    ledger.parked.push({...run,retryAt:now+6*60*MINUTE});ledger.runs[lane]=run=null;
                 }
-                if(run?.status==='failed') continue;
+                if(lane==='judgment' && ['unconfigured','untrusted','unavailable','failed'].includes(this.options.capability)){
+                    if(candidates.judgment.length)ledger.scan={at:now,status:'candidates_blocked',count:candidates.judgment.length};
+                    continue;
+                }
+                if(!run || ['done','partial_done'].includes(run.status)){
+                    const ix=ledger.parked.findIndex(p=>p.lane===lane && p.retryAt<=now);
+                    if(ix>=0){run=ledger.parked.splice(ix,1)[0];Object.assign(run,{status:'pending',attempts:0,serviceRetry:true});ledger.runs[lane]=run;}
+                }
                 const callback=lane==='mechanical'?this.options.runMechanical:this.options.runJudgment;
                 if(typeof callback!=='function') continue;
                 // Re-evaluate queued, never-executed work: symptoms may have been repaired elsewhere.
                 if(run?.status==='pending' && run.attempts===0 && !run.serviceRetry) {
                     ledger.runs[lane]=null; run=null;
                 }
-                if(!run || run.status==='done') {
-                    const items=candidates[lane].sort((a,b)=>(b.score??0)-(a.score??0)||symptomKey(a).localeCompare(symptomKey(b))).slice(0,20);
-                    if(!items.length && !(lane==='judgment' && fallback)) continue;
+                if(!run || ['done','partial_done'].includes(run.status)) {
+                    const reservedScopes=new Set(ledger.parked.filter(p=>p.lane===lane).flatMap(p=>p.items.map(s=>s.scope)));
+                    const priority=(a,b)=>(b.score??0)-(a.score??0)||symptomKey(a).localeCompare(symptomKey(b));
+                    const reportTime=s=>mechanicalReports?.[symptomKey(s)]??Number.NEGATIVE_INFINITY;
+                    const order=lane==='mechanical' ? (a,b)=>reportTime(a)-reportTime(b)||priority(a,b) : priority;
+                    const items=candidates[lane].filter(s=>!reservedScopes.has(s.scope)).sort(order).slice(0,20);
+                    if(!items.length) continue;
                     run={id:'dream-'+randomUUID(),lane,status:'pending',attempts:0,items,day:today,dueDay:lane==='judgment'&&fallback?day:null,reason:items.length?'symptoms':'fallback',createdAt:now};
                     ledger.runs[lane]=run;
                 }
@@ -213,7 +235,7 @@ export class DreamScheduler {
             await assertLease();
             const callback=run.lane==='mechanical'?this.options.runMechanical:this.options.runJudgment;
             result=await callback({runId:run.id,lane:run.lane,items:structuredClone(run.items),day:run.day,reason:run.reason,maxItems:20,signal:controller.signal,assertLease});
-            if(result?.status!=='done') throw Error('dream runner did not acknowledge done');
+            if(result?.status!=='done' && !(run.lane==='mechanical' && result?.status==='partial_done')) throw Error('dream runner did not acknowledge done');
             if(run.lane==='judgment') {
                 const keys=result.consumedEvidenceKeys ?? [];
                 const allowed=new Set(run.items.filter(s=>typeof s.evidenceKey==='string' && s.evidenceKey).map(evidenceKey));
@@ -228,12 +250,29 @@ export class DreamScheduler {
             const ledger=await load(this.file), current=ledger.runs[run.lane];
             if(current?.token!==run.token || current.status!=='running') throw Error('dream lease lost before commit');
             if(error) {
-                current.error=String(error.message??error); current.status=current.attempts>=5?'failed':'pending';
+                current.error='LANE_FAILED';
+                this.manager.log?.warn?.('dream.laneFailed',{lane:run.lane,runId:run.id,attempt:current.attempts,code:'LANE_FAILED'}); current.status=current.attempts>=5?'failed':'pending';
                 current.retryAt=now+(RETRY[current.attempts-1]??0);
             } else {
-                current.status='done'; current.finishedAt=now; ledger.last[run.lane]=now;
+                delete current.error;
+                const previousCounts=ledger.quarantineCounts??{};
+                for(const [domain,count] of Object.entries(result.quarantineCounts??{})){
+                    if(count && count!==previousCounts[domain])this.manager.log?.warn?.('dream.quarantined',{lane:run.lane,runId:run.id,domain,count,code:'INVALID_RECORD'});
+                }
+                ledger.quarantineCounts={...previousCounts,...result.quarantineCounts};
+                current.status=result.status; current.finishedAt=now; ledger.last[run.lane]=now;
+                if(run.lane==='judgment')ledger.scan={at:now,status:'candidates_found',count:run.items.length};
+                if(result.status==='done'){ledger.lastSuccess??={};ledger.lastSuccess[run.lane]=now;}
+                const resolved = run.lane==='mechanical' ? new Set((result.resolved??[]).map(symptomKey)) : null;
                 for(const s of run.items) {
-                    if(run.lane==='mechanical') ledger.seen[symptomKey(s)]=now;
+                    if(resolved) {
+                        const key=symptomKey(s);
+                        ledger.mechanicalReports??={};
+                        if(resolved.has(key)) {
+                            ledger.seen[key]=now;
+                            delete ledger.mechanicalReports[key];
+                        } else ledger.mechanicalReports[key]=now;
+                    }
                     else if(s.evidenceKey && consumed.has(evidenceKey(s))) {
                         ledger.seen[symptomKey(s)]=now;
                         ledger.evidence[evidenceKey(s)]=run.id;
@@ -245,6 +284,7 @@ export class DreamScheduler {
                 current.summary={changed:Number.isFinite(result.changed)?result.changed:null,pending:Number.isFinite(result.pending)?result.pending:null};
             }
             await save(this.file,ledger);
+            if(this.options.reconcile) await this.options.reconcile(ledger,current);
         });
         await fs.rm(heartbeatFile,{force:true});
         return error ? RETRY[run.attempts-1]??MINUTE : MINUTE;

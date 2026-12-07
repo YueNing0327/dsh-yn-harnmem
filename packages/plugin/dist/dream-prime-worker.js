@@ -4,7 +4,7 @@ import { createPrivateKey } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { writePrimeApproval } from '@harnmem/core';
-import { reviewContext, verifyContextOriginals } from '../../@harnmem/core/dist/source-dream-context.js';
+import { reviewContext, verifyContextOriginals } from '@harnmem/core/source-dream-context';
 
 const workerPath = fileURLToPath(import.meta.url);
 

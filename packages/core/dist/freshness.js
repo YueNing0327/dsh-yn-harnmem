@@ -1,13 +1,12 @@
+import {projectIndexRecord} from './index-projection.js';
 export function checkShard(raw, name, seq, {records, errors}) {
-    const byId = new Map(records.map(r => [r.id, r]));
+    const byId = new Map(records.map(record=>[record.id,projectIndexRecord(record).metadata]));
     const docs = Array.isArray(raw?.docs) ? raw.docs : [];
     const shardStale = ![2,3].includes(raw?.version) || raw.name !== name || raw.seq !== seq;
-    const metadataFields = ['title', 'description', 'type', 'status', 'importance', 'confidence', 'pinned', 'sensitive', 'created', 'updated', 'validFrom', 'validTo', 'supersededBy', 'project', 'scope'];
-    const matches = d => {
-        const record = byId.get(d.id);
-        return record && record.bodyHash === d.contentHash && record.pool === d.pool
-            && metadataFields.every(field => record[field] === d[field])
-            && ['aliases', 'triggers', 'tags', 'entities', 'links'].every(field => JSON.stringify(record[field] ?? []) === JSON.stringify(d[field] ?? []));
+    const matches = doc => {
+        const expected=byId.get(doc.id);
+        return expected && Object.entries(expected).every(([key,value])=>Array.isArray(value)
+            ? JSON.stringify(value)===JSON.stringify(doc[key]??[]) : doc[key]===value);
     };
     const contentStale = !!errors.length || docs.length !== byId.size || docs.some(d => !matches(d)) || new Set(docs.map(d => d.id)).size !== docs.length;
     return {shardStale,contentStale};

@@ -104,7 +104,7 @@ export async function searchNotes(t,args,limit,postRead=false){
  }
  const retriever=new SnapshotRetriever({allowSensitive:t.sensitive===true,config:{...config,sharedDir:undefined},index:{get:async s=>indexes.get(s)},store,getProjectId:()=>t.c.domain,loadSynonyms:()=>t.s.synonyms??new Map()});
  const query=bounded(args.query,2048);
- const result=await retriever.search({query,limit,scope:args.scope??'all',includeArchived:args.include_archived===true,...(args.entity?{entity:String(args.entity).toLowerCase()}:{}),...(t.historical?{asOf:t.at}:{}),debug:true});
+ const result=await retriever.search({query,limit,scope:args.scope??'all',includeArchived:args.include_archived===true,...(t.onCandidates?{_onRetrievalCandidates:t.onCandidates}:{}),...(args.entity?{entity:String(args.entity).toLowerCase()}:{}),...(t.historical?{asOf:t.at}:{}),debug:true});
  const hits=result.results.map(h=>rows.get(h.id)).filter(Boolean);
  // Post-read adjudication uses the authorized ranking, never the legacy refusal.
  if(postRead)return {abstained:false,lowConfidence:false,hits};

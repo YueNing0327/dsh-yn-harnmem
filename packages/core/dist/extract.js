@@ -20,9 +20,54 @@ export const EXTRACT_TOKEN_CEILING = 16384;
 /** Hard extraction deadline; write.llmTimeoutMs overrides it explicitly. */
 export const DEFAULT_EXTRACT_TIMEOUT_MS = 120000;
 
+/** Hard ceiling on extracted units per run (B2 extraction gate). */
+export const MAX_EXTRACT_UNITS = 5;
+/** Exact wikilink coordinate: [[path:line]], [[path:a-b]], [[session#seq]], or [[mem_id]]. */
+export const EXACT_WIKILINK_RE = /\[\[(?:[^\[\]\r\n|]+:(?:\d+(?:-\d+)?)|[A-Za-z0-9_~.-]+#\d+|mem_[0-9A-Za-z_-]{6,})(?:\|[^\[\]\r\n]+)?\]\]/;
+const BARE_RELATION_LINE_RE = /^\s*(?:[-*•]\s*)?(?:relations?|关系|关联)\s*[:：]\s*(.+)$/i;
+const BARE_WIKILINK_LINE_RE = /^\s*(?:[-*•]\s*)?\[\[[^\[\]\r\n]+\]\]\s*$/;
+const OBSERVED_HEADER_RE = /^\s*Observed\s*:\s*\d{4}-\d{2}-\d{2}\s*$/i;
+const WEAK_REJECTION_REASONS = new Set(['below_min_confidence', 'below_min_importance', 'weak_content']);
+function meaningfulProseLen(text) {
+    return String(text ?? '')
+        .replace(/\[\[[^\[\]\r\n]+\]\]/g, ' ')
+        .replace(/[\s\-*•#:：,，。.!！?？;；()（）\[\]【】"'`~]/g, '')
+        .length;
+}
+export function hasRelationSentenceWithWikilink(content) {
+    if (typeof content !== 'string' || !content.trim()) return false;
+    for (const rawLine of content.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || OBSERVED_HEADER_RE.test(line)) continue;
+        if (EXACT_WIKILINK_RE.test(line) && meaningfulProseLen(line) >= 6) return true;
+    }
+    return false;
+}
+function validateRelationExpression(item, content) {
+    if (Object.hasOwn(item, 'relation') && item.relation !== undefined) return 'bare_relation_field';
+    if (Object.hasOwn(item, 'relations') && item.relations !== undefined) return 'bare_relation_field';
+    for (const rawLine of content.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (BARE_WIKILINK_LINE_RE.test(line)) return 'bare_relation_expression';
+        const m = BARE_RELATION_LINE_RE.exec(line);
+        if (m && !(EXACT_WIKILINK_RE.test(m[1]) && meaningfulProseLen(m[1]) >= 6)) return 'bare_relation_expression';
+    }
+    const hasLinkTargets = (Array.isArray(item.links) && item.links.some(t => typeof t === 'string' && t.trim()))
+        || (Array.isArray(item.supersedes) && item.supersedes.some(t => typeof t === 'string' && t.trim()));
+    if (hasLinkTargets && !hasRelationSentenceWithWikilink(content)) return 'missing_relation_sentence_wikilink';
+    return null;
+}
+function isWeakContent(content) {
+    const body = content.split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(line => line && !OBSERVED_HEADER_RE.test(line))
+        .join(' ');
+    return meaningfulProseLen(body) < 6;
+}
 /** Budget at most 640 tokens per entry plus the JSON envelope. */
-export function extractMaxTokens(_digestChars, cap = 4096, slots = 6) {
-    return Math.min(cap, 256 + 640 * Math.min(6, Math.max(1, slots)));
+export function extractMaxTokens(_digestChars, cap = 4096, slots = MAX_EXTRACT_UNITS) {
+    return Math.min(cap, 256 + 640 * Math.min(MAX_EXTRACT_UNITS, Math.max(1, slots)));
 }
 export const DEFAULT_EXTRACT_PROMPT = `You extract durable memory from a session transcript. Sessions come from two kinds of work: software-engineering sessions with a coding assistant, and personal-assistant sessions about everyday life (trips, purchases, health, work, hobbies, people). Extract durable knowledge of both kinds.
 Return JSON only: {"memories": [ {"title": string, "description": string (one sentence, <=160 chars), "content": string (markdown, 3-12 lines), "type": "user"|"feedback"|"project"|"reference", "scope": "user"|"project", "category": string, "tags": string[], "entities": string[], "importance": number (0-10), "confidence": number (0-1), "links": string[] (existing memory ids only), "supersedes": string[], "evidence": string[] (role@turn-N), "evidenceRefs": [{"session": string, "seq": number}], "aliases": string[]} ]}
@@ -34,9 +79,9 @@ Rules:
 4. Do NOT store: transient task state, code that is in the repo, facts already covered by AGENTS.md/project docs, or secrets. Store only what the transcript supports; never invent.
 5. Same language as the user's conversation (Chinese stays Chinese).
 6. Every entry needs an Observation Date from the transcript; put it as the first line of content: "Observed: YYYY-MM-DD".
-7. Avoid duplicating existing memories (see list). If related, link by id instead of restating.
-8. Exhaustive extraction: cover every distinct durable fact in the digest; do not stop after the first topic. Max 6 entries.
-9. If nothing is durable, return {"memories": []}.
+7. Avoid duplicating existing memories (see list). Do NOT emit bare "relation" or "relations" fields. Whenever a memory relates to, refines, or supersedes an existing memory or source, express the relationship in content as a complete sentence containing an exact wikilink coordinate ([[path:line]], [[session#seq]], or [[mem_id]]), e.g. "Replaces the prior policy in [[mem_01...]] based on [[session#42]].", and list only existing memory ids in "links".
+8. Extraction gate (fewer is better than weak): return at most 5 high-signal durable entries per run (max_units <= 5). Drop speculative, trivial, redundant, or low-confidence candidates here — never pass weak candidates downstream.
+9. Returning {"memories": []} is completely valid and preferred when nothing clearly durable is present; never pad output.
 10. Never invent ids, versions, numbers or dates.`;
 export const DEFAULT_CONSOLIDATE_PROMPT = `You consolidate a personal memory store into a topical digest.
 Return JSON only: {"digest": {"title": string, "content": string (markdown, <=40 lines), "sources": string[] (memory ids)}}
@@ -49,14 +94,50 @@ Merge overlapping facts, resolve contradictions in favor of the newest observati
 // The installed v1 default was copied to <home> by older releases. Treat
 // only that exact default as a legacy default, not as a custom override.
 const legacyExtractAsset = "95c52ba32d3fd40069cba46bf618cd6c3ea6202681d72431dc7c38997a64c22b";
+function sha256Text(text) {
+    return createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
+}
 export function resolvePrompt(home, name, fallbackSystem) {
+    const userPath = join(home, "prompts", `${name}.md`);
     const raw = name === "extract" ? readAssetRaw(home, "prompts/extract.md") : null;
-    const asset = name !== "extract" ? loadPromptAsset(home, name) :
-        raw && createHash("sha256").update(raw.text, "utf8").digest("hex") !== legacyExtractAsset
-            ? parsePromptAsset(name, raw.text, raw.source) : null;
-    if (asset && asset.system.trim())
-        return asset;
-    return { name, version: 0, system: fallbackSystem, user: null, source: "(built-in)" };
+    let legacyPromptIgnored = false;
+    let ignoredAssetSha256 = null;
+    let ignoredAssetPath = null;
+    let asset = null;
+    if (name !== "extract") {
+        asset = loadPromptAsset(home, name);
+    } else if (raw) {
+        const rawSha = sha256Text(raw.text);
+        if (rawSha === legacyExtractAsset) {
+            legacyPromptIgnored = true;
+            ignoredAssetSha256 = rawSha;
+            ignoredAssetPath = raw.source;
+        } else {
+            asset = parsePromptAsset(name, raw.text, raw.source);
+        }
+    }
+    if (asset && asset.system.trim()) {
+        const promptSource = asset.source === userPath ? "user_override" : "shipped";
+        return {
+            ...asset,
+            promptSource,
+            promptSha256: sha256Text(asset.system),
+            promptChars: asset.system.length,
+            legacyPromptIgnored: false,
+        };
+    }
+    return {
+        name,
+        version: 0,
+        system: fallbackSystem,
+        user: null,
+        source: "(built-in)",
+        promptSource: legacyPromptIgnored ? "legacy_ignored" : "built_in",
+        promptSha256: sha256Text(fallbackSystem),
+        promptChars: fallbackSystem.length,
+        legacyPromptIgnored,
+        ...(legacyPromptIgnored ? { ignoredAssetSha256, ignoredAssetPath } : {}),
+    };
 }
 export const EXTRACT_WINDOW = "head-tail-12000/1200";
 export const LEGACY_EXTRACT_WINDOW = "tail-6000/1200";
@@ -230,8 +311,11 @@ function completeMemoryPrefix(text) {
     return memories;
 }
 
-function parseExtraction(text, allowed, maxRecords = Infinity, finish, validation = {}) {
+function parseExtraction(text, allowed, maxRecords = MAX_EXTRACT_UNITS, finish, validation = {}) {
     const records = [];
+    const cap = Number.isFinite(maxRecords) ? Math.min(MAX_EXTRACT_UNITS, Math.max(0, Math.trunc(maxRecords))) : MAX_EXTRACT_UNITS;
+    const minConfidence = Number.isFinite(validation.minConfidence) ? validation.minConfidence : 0.5;
+    const minImportance = Number.isFinite(validation.minImportance) ? validation.minImportance : 2;
     const summary = { responseStatus: 'invalid-json', locatorsRejected: 0, recordsWithoutLocator: 0,
         inputCount: 0, passedCount: 0, rejectionReasons: {} };
     const reject = reason => { summary.rejectionReasons[reason] = (summary.rejectionReasons[reason] ?? 0) + 1; };
@@ -256,6 +340,9 @@ function parseExtraction(text, allowed, maxRecords = Infinity, finish, validatio
         const title = typeof item.title === "string" ? item.title.trim() : "";
         const content = typeof item.content === "string" ? item.content.trim() : "";
         if (!title || !content) { reject('missing_title_or_content'); continue; }
+        const relationError = validateRelationExpression(item, content);
+        if (relationError) { reject(relationError); continue; }
+        if (isWeakContent(content)) { reject('weak_content'); continue; }
         const typeRaw = typeof item.type === "string" ? item.type : "project";
         const type = types.includes(typeRaw) ? typeRaw : "project";
         const scopeRaw = typeof item.scope === "string" ? item.scope : type === "user" ? "user" : "project";
@@ -268,10 +355,12 @@ function parseExtraction(text, allowed, maxRecords = Infinity, finish, validatio
         summary.locatorsRejected += offered.length - matched.length;
         const refs = validation.requireVerifiedEvidence ? matched.filter(ref => ref.verified === true) : matched;
         if (validation.requireVerifiedEvidence && !refs.length) { reject('missing_verified_evidence'); continue; }
-        const confidence = typeof item.confidence === 'number' ? Math.max(0, Math.min(1, item.confidence)) : 0.7;
-        if (confidence < (validation.minConfidence ?? 0)) { reject('below_min_confidence'); continue; }
+        const confidence = typeof item.confidence === 'number' && Number.isFinite(item.confidence) ? Math.max(0, Math.min(1, item.confidence)) : 0.7;
+        if (confidence < minConfidence) { reject('below_min_confidence'); continue; }
+        const importance = typeof item.importance === "number" && Number.isFinite(item.importance) ? Math.max(0, Math.min(10, item.importance)) : 5;
+        if (importance < minImportance) { reject('below_min_importance'); continue; }
+        if (records.length >= cap) { reject('exceeds_max_units'); continue; }
         summary.passedCount++;
-        if (records.length >= maxRecords) continue;
         records.push({
             title: title.slice(0, 200),
             description: typeof item.description === "string" ? item.description.slice(0, 200) : title.slice(0, 200),
@@ -281,7 +370,7 @@ function parseExtraction(text, allowed, maxRecords = Infinity, finish, validatio
             category: typeof item.category === "string" ? item.category : undefined,
             tags: Array.isArray(item.tags) ? item.tags.filter((t) => typeof t === "string").slice(0, 12) : [],
             entities: Array.isArray(item.entities) ? item.entities.filter((t) => typeof t === "string").slice(0, 12) : [],
-            importance: typeof item.importance === "number" ? Math.max(0, Math.min(10, item.importance)) : 5,
+            importance,
             confidence,
             links: Array.isArray(item.links) ? item.links.filter((t) => typeof t === "string").slice(0, 8) : [],
             supersedes: Array.isArray(item.supersedes)
@@ -292,8 +381,11 @@ function parseExtraction(text, allowed, maxRecords = Infinity, finish, validatio
             ...(typeof item.pendingKey === 'string' ? {pendingKey:item.pendingKey} : {}),
         });
     }
-    if (summary.responseStatus === 'ok' && summary.inputCount > 0 && summary.passedCount === 0)
-        summary.responseStatus = 'all_invalid';
+    if (summary.responseStatus === 'ok' && summary.inputCount > 0 && summary.passedCount === 0) {
+        const reasons = Object.keys(summary.rejectionReasons);
+        const weakOnly = reasons.length > 0 && reasons.every(reason => WEAK_REJECTION_REASONS.has(reason));
+        if (!weakOnly) summary.responseStatus = 'all_invalid';
+    }
     return { records, summary };
 }
 /** One bounded extraction call. Returns [] when the LLM is absent or output is unusable. */
@@ -364,9 +456,21 @@ export async function runExtractionAttempt(llm, config, input) {
     // ask with the digest so short sessions stay cheap and long ones get room.
     const capRaw = config.extractLlm?.maxTokens;
     const cap = Number.isFinite(capRaw) && capRaw > 0 ? Math.floor(capRaw) : EXTRACT_TOKEN_CEILING;
-    const maxTokens = extractMaxTokens(digestChars, cap, input.evidenceOnly?.length ?? 6);
+    const maxTokens = extractMaxTokens(digestChars, cap, input.evidenceOnly?.length ?? MAX_EXTRACT_UNITS);
     const home = config.home ?? resolveHome();
     const asset = resolvePrompt(home, "extract", DEFAULT_EXTRACT_PROMPT);
+    const promptAudit = {
+        promptSha256: asset.promptSha256,
+        promptSource: asset.promptSource,
+        promptChars: asset.promptChars,
+        promptVersion: asset.version,
+        promptAssetPath: asset.source,
+        ...(asset.legacyPromptIgnored ? {
+            legacyPromptIgnored: true,
+            ignoredAssetSha256: asset.ignoredAssetSha256,
+            ignoredAssetPath: asset.ignoredAssetPath,
+        } : {}),
+    };
     const existingList = buildExistingList(input.existing) || "(none)";
     const legacyUserPrompt = [
         `Project: ${input.projectName ?? "(unknown)"}`,
@@ -423,7 +527,7 @@ export async function runExtractionAttempt(llm, config, input) {
     const request = {
         // Caller hint only: adapters fall back to prompt.length when absent.
         meta: { digestChars },
-        system: `${asset.system}\n${asset.system === DEFAULT_EXTRACT_PROMPT ? "" : "Extend the output schema and examples above with evidenceRefs and aliases. "}The session is ${JSON.stringify(input.sessionId ?? null)}. In [turn N], N is the event sequence number, not a conversation turn number. Do not use N to infer conversation length. Every memory supported by marked lines must include 1–3 locators copied from those lines as evidence: ["role@turn-N"] or evidenceRefs: [{"session": session, "seq": N}]. For example, [turn 1234] user: ... becomes "user@turn-1234". If only unmarked lines support the memory, use []. Never invent locators. Required field on each memory: "aliases": string[]. Copy short alternative user phrasings supported by the transcript, e.g. {"title":"原文区","aliases":["会话备份放哪"]}. Use [] without a supported phrasing.`,
+        system: `${asset.system}\n${asset.system === DEFAULT_EXTRACT_PROMPT ? "" : "Extend the output schema and examples above with evidenceRefs and aliases. "}The session is ${JSON.stringify(input.sessionId ?? null)}. In [turn N], N is the event sequence number, not a conversation turn number. Do not use N to infer conversation length. Every memory supported by marked lines must include 1–3 locators copied from those lines as evidence: ["role@turn-N"] or evidenceRefs: [{"session": session, "seq": N}]. For example, [turn 1234] user: ... becomes "user@turn-1234". If only unmarked lines support the memory, use []. Never invent locators. Required field on each memory: "aliases": string[]. Copy short alternative user phrasings supported by the transcript, e.g. {"title":"原文区","aliases":["会话备份放哪"]}. Use [] without a supported phrasing. Max 5 durable entries per run; returning {"memories": []} is valid; omit weak candidates. Never emit bare "relation" or "relations" fields; express any relationship in content as a complete sentence with an exact wikilink ([[path:line]], [[session#seq]], or [[mem_id]]).`,
         prompt: input.evidenceOnly ? userPrompt+'\nResolve only the following pending slots using supported event coordinates. Copy the slot key into pendingKey, even if you rewrite the title. Omit unrelated memories: '+JSON.stringify(input.evidenceOnly) : userPrompt,
         temperature: 0,
         purpose: 'extraction',
@@ -438,6 +542,7 @@ export async function runExtractionAttempt(llm, config, input) {
         digestChars,
         digestLines: lineCount,
         timeoutMs,
+        ...promptAudit,
     });
     let response;
     try {
@@ -482,6 +587,7 @@ export async function runExtractionAttempt(llm, config, input) {
             digestChars,
             maxTokens,
             timeoutMs,
+            ...promptAudit,
         });
     }
     finally {
@@ -498,10 +604,16 @@ export async function runExtractionAttempt(llm, config, input) {
             digestChars,
             maxTokens,
             timeoutMs,
+            ...promptAudit,
         });
     }
-    const validation = input.requireVerifiedEvidence ? {requireVerifiedEvidence: true, minConfidence: config.write?.minConfidence} : undefined;
-    const { records, summary } = parseExtraction(response.text, refs, config.write?.maxPerRun ?? 6, response.finish, validation);
+    const validation = {
+        requireVerifiedEvidence: Boolean(input.requireVerifiedEvidence),
+        minConfidence: config.write?.minConfidence ?? 0.5,
+        minImportance: config.write?.minImportance ?? 2,
+    };
+    const maxUnits = Math.min(MAX_EXTRACT_UNITS, Math.max(0, Math.trunc(config.write?.maxPerRun ?? MAX_EXTRACT_UNITS)));
+    const { records, summary } = parseExtraction(response.text, refs, maxUnits, response.finish, validation);
     const counts = {inputCount: summary.inputCount, passedCount: summary.passedCount, rejectionReasons: summary.rejectionReasons};
     const measured = { ...cost(), finish: response.finish ?? null, responseChars: response.text.length, model: response.model ?? null };
     try {

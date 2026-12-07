@@ -66,7 +66,7 @@ export async function appendAuditLine(file, data) {
 async function bytes(file) {try{return await fs.readFile(file);}catch(e){if(e.code==='ENOENT')return null;throw e;}}
 function checked(store, rel) {
     if (/^@shared\/[A-Za-z0-9_-]{1,80}\.md$/.test(rel) && path.basename(path.dirname(store.home))==='ws') return path.join(path.dirname(path.dirname(store.home)),'shared',rel.slice(8));
-    if (!/^(?:memories\/(?:user|projects\/[\w.-]+)\/(?:[A-Za-z0-9_-]{1,80}|MEMORY)\.md|index\/(?:[\w.-]+\.json|\.lexical-current\.pointer)|dream\/judged\/[0-9a-f]{64}\.json|state\/(?:seq\.json|audit\.jsonl))$/.test(rel) || rel.split('/').some(p=>p==='.'||p==='..')) throw Error('invalid maintenance journal path');
+    if (!/^(?:memories\/(?:user|projects\/[\w.-]+)\/(?:[A-Za-z0-9_-]{1,80}|MEMORY)\.md|index\/(?:[\w.-]+\.json|\.lexical-current\.pointer)|dream\/judged\/[0-9a-f]{64}\.json|dream\/p2\/CURRENT\.json|state\/(?:seq\.json|audit\.jsonl))$/.test(rel) || rel.split('/').some(p=>p==='.'||p==='..')) throw Error('invalid maintenance journal path');
     return store.path(...rel.split('/'));
 }
 
@@ -143,6 +143,20 @@ async function saveJournal(store, state) {
     await fs.writeFile(file+'.prepare',JSON.stringify({version:2, digest:sha(body), body}),{flush:true});
     await fs.rename(file+'.prepare',file);
 }
+// Announce the reservation before sampling C. A reader can observe either journal
+// while its replacement is being flushed. Both must fence the sampled timestamp.
+export async function reserveDreamPublication(store,clock) {
+    const tx=intents.getStore();
+    if (!tx?.active || !tx.dynamic || tx.store!==store) throw Error('publication requires an active dream transaction');
+    const floor=clock();
+    tx.state.publicationBoundary=floor;
+    await saveJournal(store,tx.state);
+    const at=clock();
+    if (!Number.isSafeInteger(at) || at<floor) throw Error('invalid publication clock');
+    tx.state.publicationBoundary=at;
+    await saveJournal(store,tx.state);
+    return at;
+}
 // Persist an after-image fingerprint before the corresponding write.
 export async function recordIntent(file, data) {
     const tx = intents.getStore();
@@ -162,7 +176,7 @@ export async function recordIntent(file, data) {
     }
     if (current !== (entry.after ?? entry.beforeHash)) throw conflict(rel);
     entry.previousAfter = entry.after;
-    entry.after = sha(data);
+    entry.after = digest(data);
     await saveJournal(tx.store,tx.state);
 }
 
@@ -190,7 +204,7 @@ async function restore(store) {
         const dir=path.dirname(file), prefix=path.basename(file)+'.'+owner+'.';
         for(const name of await fs.readdir(dir)) if(name.startsWith(prefix) && /^[0-9a-z]+\.tmp$/.test(name.slice(prefix.length))) await fs.rm(path.join(dir,name));
         if (current === digest(before)) continue;
-        if (j.version===1 || !e.after || (current !== e.after && current !== e.previousAfter)) { preserved.push(rel); continue; }
+        if (j.version===1 || !Object.hasOwn(e,'after') || (current !== e.after && current !== e.previousAfter)) { preserved.push(rel); continue; }
         if (before===null) await fs.unlink(file);
         else { const tmp=file+'.maintenance-restore'; await fs.writeFile(tmp,before); await fs.rename(tmp,file); }
     }
@@ -213,7 +227,7 @@ async function snapshot(store,shard,expected,records) {
     for(const row of expected) if(JSON.stringify(await store.readRecord(shard,row.id))!==JSON.stringify(row)) throw conflict(row.id);
     const files=records.map(r=>store.recordPath(shard,r.id));
     for(let i=0;i<records.length;i++) if(!expected.some(r=>r.id===records[i].id) && await bytes(files[i])!==null) throw conflict(records[i].id);
-    const targets=[...files,store.indexFile(shard),store.path('state','seq.json'),store.path('index','.lexical-current.pointer')];
+    const targets=[...files,store.path('state','seq.json'),store.path('index','.lexical-current.pointer')];
     const entries=[];
     for(const file of targets){
         const rel=path.relative(store.home,file).split(path.sep).join('/');checked(store,rel);
@@ -226,7 +240,7 @@ async function verify(store,state) {
     for(const e of state.entries) if(digest(await bytes(checked(store,e.rel)))!==e.beforeHash) throw conflict(e.rel);
 }
 // Under the home lock, journal each destination before the first atomic rename.
-export async function dreamTransaction(store, work) {
+export async function dreamTransaction(store, work, beforeCommit) {
     if(store.readOnly) throw Error('read-only');
     const state = {owner:process.pid, entries:[]};
     return store.exclusive(() => withAuditTransaction(store, state, true, async tx => {
@@ -234,6 +248,7 @@ export async function dreamTransaction(store, work) {
             await saveJournal(store,state);
             const value = await intents.run(tx,work);
             await drainAudit(tx);
+            if (beforeCommit) await beforeCommit();
             await fs.unlink(journal(store));
             return value;
         } catch (error) {
@@ -246,6 +261,7 @@ export async function dreamTransaction(store, work) {
 export async function publish(engine,shard,expected,records,audit) {
     if(engine.config.readOnly) throw Error('read-only');
     const {store}=engine;
+    const encoded=records.map(record=>serializeRecord(record));
     const state=await store.exclusive(()=>snapshot(store,shard,expected,records));
     return exclusive(store, () => withAuditTransaction(store, state, false, async tx => {
         await verify(store,state);
@@ -253,8 +269,7 @@ export async function publish(engine,shard,expected,records,audit) {
             await saveJournal(store,state);
             await verify(store,state);
             await intents.run(tx,async()=>{
-                for(const record of records) await atomicWriteFile(store.recordPath(shard,record.id),serializeRecord(record));
-                await store.rebuildIndexFile(shard);
+                for(const [i,record] of records.entries()) await atomicWriteFile(store.recordPath(shard,record.id),encoded[i]);
                 await store.bumpSeq(shard.name);
                 await engine.index.rebuild(shard);
                 await store.audit(audit);
@@ -270,5 +285,6 @@ export async function publish(engine,shard,expected,records,audit) {
             engine.index.invalidate();throw e;
         }
         engine.index.invalidate();engine.invalidateContext();
+        await store.repairIndexFile(shard);
     }));
 }

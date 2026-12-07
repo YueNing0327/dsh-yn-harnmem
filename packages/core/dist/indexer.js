@@ -1,13 +1,12 @@
 import { committedView, stableRead } from './committed-view.js';
 import { compatibleProfile, objectFile, publishSnapshot, readObject, readSnapshot, stageObject } from './migration-store.js';
 import { lexicalProfile, sourceTermBag, bm25TermScore } from './lexical-source.js';
-import { poolOf } from './pool.js';
 import { captureShard, indexFileStamp } from './index-verification.js';
 import { clearEntries, dropEntry, retainEntry, touchEntry } from './index-residency.js';
 import { noteAdmission, noteTiming } from './timing.js';
 import { idf } from './text.js';
 import { sha256Hex } from "./util.js";
-import {redactFields} from './record-policy.js';
+import {projectIndexRecord} from './index-projection.js';
 export class ShardIndex {
     lexicalProfile = lexicalProfile('authored_note');
     name;
@@ -72,7 +71,7 @@ export class ShardIndex {
         const postings = new Map();
         const ttl = config.retrieval?.ttlDays ?? {};
         records.forEach((sourceRecord, idx) => {
-            const record = redactFields(sourceRecord);
+            const {record,metadata} = projectIndexRecord(sourceRecord);
             const { tf, len } = sourceTermBag('authored_note', {
                 title: record.title,
                 description: record.description,
@@ -82,33 +81,9 @@ export class ShardIndex {
                 body: record.content,
             });
             docs.push({
-                id: record.id,
+                ...metadata,
                 shard: name,
-                scope: record.scope,
-                project: record.project,
-                title: record.title,
-                description: record.description,
-                aliases: record.aliases ?? [],
-                triggers: record.triggers ?? [],
-                type: record.type,
-                tags: record.tags,
-                entities: record.entities,
-                status: record.status,
-                supersededBy: record.supersededBy,
-                importance: record.importance,
-                confidence: record.confidence,
-                pool: poolOf(record),
-                pinned: record.pinned,
-                sensitive: record.sensitive,
-                created: record.created,
-                updated: record.updated,
-                lastUsed: record.lastUsed ?? 0,
-                usedCount: record.usedCount,
-                validFrom: record.validFrom,
-                validTo: record.validTo,
-                links: record.links,
                 sourceTrust: trustOf(record.source.harness),
-                contentHash: record.bodyHash ?? sha256Hex(record.content).slice(0, 16),
                 ttlDays: ttl[record.type] ?? 180,
             });
             docLens.push(len);
@@ -268,10 +243,24 @@ export class IndexManager {
     /** Reuse a validated base only in a plain view of the shard. */
     async get(shard, options = {}) {
         const applyUsage = options.applyUsage !== false;
+        const read = async () => {
+            try { return await this._get(shard, applyUsage); }
+            catch (error) {
+                if (error.code !== 'UNREADABLE_NOTE_MARKDOWN') throw error;
+                // Keep a partial view in memory. The published generation must
+                // still represent a completely readable source.
+                const inventory = error.shard === shard.name ? error.inventory : await this.store.readShard(shard, true);
+                if (inventory.errors.some(entry => entry.code)) throw error;
+                const index = ShardIndex.build(shard.name, inventory.records, await this.store.getShardSeq(shard.name), this.config, shard);
+                const view = applyUsage ? this.applyUsage(index) : index;
+                Object.defineProperty(view, 'sourceInventory', { value: inventory });
+                return view;
+            }
+        };
         if (this.config.readOnly || this.store.readOnly)
-            return stableRead(this.store,undefined,() => this._get(shard,applyUsage));
-        if (committedView(this.store).active) return this.readIndex(shard,applyUsage);
-        return this.store.exclusive(() => this._get(shard, applyUsage));
+            return stableRead(this.store, undefined, read);
+        if (committedView(this.store,undefined,options.publicationAt).active) return read();
+        return this.store.exclusive(read);
     }
     async readIndex(shard, applyUsage) {
         const records = await this.readRecords(shard);
@@ -279,9 +268,15 @@ export class IndexManager {
         return applyUsage ? this.applyUsage(index) : index;
     }
     async readRecords(shard, source) {
-        const {records, errors} = await this.store.readShard(shard, true, source);
-        if (errors.length) throw Error('unreadable records: ' + errors.map(e => e.file + ': ' + e.message).join(', '));
-        return records;
+        const inventory = await this.store.readShard(shard, true, source);
+        if (inventory.errors.length) {
+            const error = Error('unreadable records: ' + inventory.errors.map(e => e.file + ': ' + e.message).join(', '));
+            if (inventory.errors.every(entry => !entry.code)) {
+                Object.assign(error, { code: 'UNREADABLE_NOTE_MARKDOWN', shard: shard.name, inventory });
+            }
+            throw error;
+        }
+        return inventory.records;
     }
     sourceKey(shard, seq, source, config) {
         const ordered = object => Object.entries(object).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
@@ -353,14 +348,24 @@ export class IndexManager {
             } else {
                 const records = await this.readRecords(shard,source);
                 index = ShardIndex.build(shard.name, records, seq, config, shard);
-                const json = index.toJson(Date.now());
+                // Derive object builtAt deterministically from source records so
+                // rebuilding an identical shard produces identical content-addressed bytes.
+                const builtAt = records.reduce((max, r) => Math.max(
+                    max,
+                    Number.isFinite(r.updated) ? r.updated : 0,
+                    Number.isFinite(r.created) ? r.created : 0,
+                ), 0);
+                const json = index.toJson(builtAt);
                 const ids = new Set(records.map(r => r.id)), dropped = [];
                 if (ids.size !== records.length) throw Error('duplicate record ids in shard: ' + shard.name);
                 for (const {record} of trash ??= await store.readTrash()) {
                     if (record.scope !== shard.scope || shard.scope === 'project' && record.project !== shard.project || ids.has(record.id)) continue;
                     dropped.push({id:record.id,status:'dropped'}); ids.add(record.id);
                 }
-                if (dropped.length) json.dropped = dropped;
+                if (dropped.length) {
+                    dropped.sort((a, b) => a.id.localeCompare(b.id));
+                    json.dropped = dropped;
+                }
                 entry = await stageObject(store,shard,json,key);
             }
             entries.push(entry);

@@ -410,6 +410,7 @@ export interface ProcessTimings {
 export interface Stats {
     timings: ProcessTimings;
     layers?: {private:number;shared:number};
+    sourceReads: {complete:boolean;privateUnreadable:number;sharedUnreadable:number};
     version: 1;
     home: string;
     project: string | null;

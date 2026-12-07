@@ -1,3 +1,4 @@
+import { resolvePrimeRoutes } from './dream-prime-model.js';
 import { DreamScheduler } from './dream-scheduler.js';
 import { createDreamRuntime } from './dream-runtime.js';
 import { provisionDreamPrime } from './dream-prime-provision.js';
@@ -27,15 +28,11 @@ import { provisionDreamPrime } from './dream-prime-provision.js';
  * Returns {prime, commands, provision, source, reason}. prime is undefined whenever no chain exists.
  */
 export async function wireDreamPrime({ ctx, settings, modelModule, modelRoots = [], env, log, trustBasis } = {}) {
-    const route = settings?.dreamLlm ?? {};
-    if (!route.provider || !route.model) return { source: 'unconfigured' };
+    const routes=resolvePrimeRoutes(settings);
+    if (!routes) return { source: 'unconfigured' };
     const injected = ctx?.get?.('harnmemDreamPrimeHost');
-    if (injected) {
-        // The provisioning broker owns the keys and owner operations. Only pass its limited runner here.
-        if (typeof injected.select !== 'function' || typeof injected.runner?.run !== 'function') throw Error('incomplete dream prime host');
-        return { source: 'host', prime: { select: injected.select.bind(injected), run: input => injected.runner.run(input) },
-            commands: ctx.get?.('harnmemDreamOwnerCommands') };
-    }
+    // An opaque injected runner cannot attest its actual dispatch destinations.
+    if(injected)return {source:'unavailable',reason:'role_routing_unverified'};
     // An authenticated host hands the basis over directly (argument) or publishes it as a service;
     // a bag of unverified fields spread from config is not a basis and is not looked for here.
     const basis = trustBasis ?? ctx?.get?.('harnmemDreamTrust');
@@ -48,8 +45,7 @@ export async function wireDreamPrime({ ctx, settings, modelModule, modelRoots = 
     if (typeof modelModule !== 'string' || !modelModule) return { source: 'unavailable', reason: 'dream_prime_provision_configuration' };
     let provision;
     try {
-        provision = await provisionDreamPrime({ home: settings?.home, ctx, provider: route.provider, model: route.model,
-            modelModule, modelRoots, env, log, ...basis });
+        provision = await provisionDreamPrime({ ...basis, home: settings?.home, ctx, routes, modelModule, modelRoots, env, log });
     } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         log?.error?.('dream.prime.unavailable', { reason });
@@ -60,13 +56,31 @@ export async function wireDreamPrime({ ctx, settings, modelModule, modelRoots = 
         commands: provision.commands };
 }
 
+export async function semanticCapability(settings, registry) {
+ const reasons=[];
+ for(const role of ['dream','review','backup']){
+   const route=settings?.dreamRoles?.[role];
+   if(!route?.provider || !route.model){reasons.push(role+':missing');continue;}
+   try{if(await registry?.hasRoute?.(route.provider,route.model)!==true)reasons.push(role+':unavailable');}
+   catch{reasons.push(role+':registry_error');}
+ }
+ return {enabled:reasons.length===0,reason:reasons.length?'未配置模型线路，语义梦停用':null,reasons};
+}
 export async function startDreamService(ctx, manager, options = {}) {
     const { settings } = manager;
     if (!settings.governance?.dreamSchedule || settings.readOnly) return { wake() {}, async close() {} };
     const { installDreamActivity } = await import('./dream-activity.js');
     const activity = await installDreamActivity(ctx, manager);
     const log = options.log ?? manager.log;
-    const wired = await wireDreamPrime({ ctx, settings, log, ...options });
+    let registry=options.registry;try{registry??=ctx.get?.('harnmemModelHost');}catch{}
+    const capability=await semanticCapability(settings,registry);
+    if(!capability.enabled)log?.warn?.(capability.reason,{reasons:capability.reasons});
+    // Route discovery cannot grant any of the identities or ACLs needed for write-back.
+    let p3Host;try{p3Host=ctx.get?.('harnmemDreamP3');}catch{}
+    const wired=p3Host ? {source:'host'} : capability.enabled ? await wireDreamPrime({...options,ctx,settings,log}) :
+        {source:'untrusted'};
+    const sourceFor = status => status.enabled ? wired.source : status.reasons.some(reason=>reason.endsWith(':missing')) ? 'unconfigured' : 'unavailable';
+    manager.dreamCapability=sourceFor(capability);manager.dreamSemantic=capability;
     const prime = wired.prime && { select: wired.prime.select, run: input => activity.exclude(() => wired.prime.run(input)) };
     const actions = ctx.get?.('harnmemDreamActions');
     const runtime = createDreamRuntime({ settings, prime, lookup: actions?.lookup?.bind(actions), validateRefs: actions?.validateRefs?.bind(actions) });
@@ -80,9 +94,57 @@ export async function startDreamService(ctx, manager, options = {}) {
         if (command?.action === 'revoke' && typeof owner.revoke === 'function') return owner.revoke(command.target);
         throw Error('unknown dream owner action');
     });
-    const scheduler = new DreamScheduler(manager, { activity, missingDisplayThreshold: 20, debtThreshold: 20,
+    const scheduler = new DreamScheduler(manager, { activity, capability:manager.dreamCapability, reconcile:runtime.reconcile, missingDisplayThreshold: 20, debtThreshold: 20,
         judgmentIdleMs: 15 * 60_000, runMechanical: runtime.runMechanical, runJudgment: runtime.runJudgment });
+    let retentionTimer, maintenanceWork;
+    if(p3Host){
+        const {openCorrectionService}=await import('./dream-p3.js');
+        async function maintenance(){
+            const domains=await p3Host.maintenanceBindings?.()??[];
+            for(const options of domains){
+                const service=await openCorrectionService({...options,ctx,settings,registry});
+                await service.maintainer.recover();
+            }
+        }
+        const tick=()=>{if(!maintenanceWork)maintenanceWork=maintenance().catch(()=>log?.warn?.('dream.p3.maintenance_failed')).finally(()=>{maintenanceWork=undefined;});};
+        tick();retentionTimer=setInterval(tick,3600000).unref();
+    }
+    if(p3Host){
+        const {openCorrectionService}=await import('./dream-p3.js');
+        const run=async input=>{
+            await input.assertLease();input.signal?.throwIfAborted();
+            const binding=await p3Host.bind(input);
+            const service=await openCorrectionService({...binding.options,ctx,settings,registry});
+            await service.maintainer.recover();
+            const frozen=await service.maintainer.freeze(binding.freeze);
+            const proposal=await service.propose(frozen,{ids:binding.noteIds,signal:input.signal});
+            await input.assertLease();await p3Host.submitForApproval({runId:input.runId,frozen,proposal});
+            return {status:'done',runId:input.runId,changed:0,pending:proposal.accepted.length,produced:true,consumedEvidenceKeys:[],quarantinedCount:0,resolved:[]};
+        };
+        scheduler.options.runJudgment=input=>activity.exclude(()=>run(input));
+    }
+    // Registrations and credentials can arrive after apply(). Ignore stale in-flight checks.
+    let revision=0,closed=false,retryTimer;
+    async function refreshRoutes(){
+        if(closed)return;
+        clearTimeout(retryTimer);
+        const current=++revision, status=await semanticCapability(settings,registry);
+        if(closed || current!==revision)return;
+        manager.dreamSemantic=status;
+        scheduler.options.capability=manager.dreamCapability=sourceFor(status);
+        // Catalog guards can become ready after registration without emitting a model event.
+        if(scheduler.options.capability==='unavailable' && !status.enabled) retryTimer=setTimeout(refreshRoutes,10000).unref();
+        scheduler.wake();
+    }
+    const subscriptions=[
+        ctx.on?.('internal/service',name=>{if(name==='llm'||name==='credentials')return refreshRoutes();}),
+        ctx.on?.('llm/adapters-updated',refreshRoutes),
+        ctx.on?.('llm/models-updated',refreshRoutes),
+        ctx.on?.('credentials/reference-updated',refreshRoutes),
+        ctx.on?.('loader/volatile-update',refreshRoutes),
+    ];
+    void refreshRoutes();
     scheduler.wake();
-    return { wake: () => scheduler.wake(), primeSource: wired.source,
-        async close() { try { await scheduler.close(); } finally { try { await detach?.(); } finally { try { await wired.provision?.close(); } finally { await activity.close?.(); } } } } };
+    return { wake: () => scheduler.wake(), get primeSource(){return manager.dreamCapability;},
+        async close() { closed=true;clearTimeout(retryTimer);for(const stop of subscriptions)if(typeof stop==='function')await stop();clearInterval(retentionTimer);await maintenanceWork;try { await scheduler.close(); } finally { try { await detach?.(); } finally { try { await wired.provision?.close(); } finally { await activity.close?.(); } } } } };
 }

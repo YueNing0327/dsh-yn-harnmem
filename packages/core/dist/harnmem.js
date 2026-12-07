@@ -3,7 +3,8 @@
  * See docs/design/07-adapter-contract.md.
  */
 import { committedView, stableRead } from './committed-view.js';
-import { noteTiming, timingSnapshot } from './timing.js';
+import { captureShard } from './index-verification.js';
+import { noteTiming, timingSnapshot, noteDreamRead } from './timing.js';
 import { residencyStats } from './index-residency.js';
 import { freshness } from './freshness.js';
 import { promises as fs } from "node:fs";
@@ -16,7 +17,7 @@ import { loadConfig, budgetOf, retrievalOf } from "./config.js";
 import { detectProject, findProject, loadProjects, registerProject } from "./project.js";
 import { Store, sanitizeFilePart, shardKey } from "./store.js";
 import { IndexManager } from "./indexer.js";
-import { Retriever } from "./retrieval.js";
+import { Retriever, parseAsOfSafe } from "./retrieval.js";
 import { Consolidator } from "./consolidate.js";
 import { exactFieldsEqual, identity, decideDedupe, supersedeOld } from "./lifecycle.js";
 import { anchorClass, anchorCounts, validException, aliasesOf, evidenceCount, evidenceRefs } from "./metadata.js";
@@ -117,6 +118,8 @@ export class HarnMem {
             modelWrites: 0,
             contextDirty: true,
             sharedSignature: null,
+            localSourceSignature: null,
+            snapshotSha: null,
             pendingReason: null,
             snapshot: null,
             lastAuditSignature: null,
@@ -162,7 +165,10 @@ export class HarnMem {
         // Usage counters are an overlay file, not part of the memory records.
         harnmem.setUsage(await store.loadUsage());
         if (!config.readOnly) await store.exclusive(async () => {
-            for (const shard of await store.listShards()) await harnmem.index.get(shard);
+            for (const shard of await store.listShards()) {
+                await harnmem.index.get(shard);
+                await store.repairIndexFile(shard);
+            }
         });
         return harnmem;
     }
@@ -214,20 +220,38 @@ export class HarnMem {
         }
         return parts.join("\u0000");
     }
-    /** Cached, byte-stable context; rebuild only when dirty, day or shared source changed. */
+    /** Compute a deterministic local-shard Markdown fingerprint so external edits invalidate cache. */
+    localSourceSignature() {
+        if (committedView(this.store).active) return null;
+        const shards = this.retriever.shards();
+        const parts = [];
+        for (const shard of shards) {
+            parts.push(shard.scope, shard.name, captureShard(this.store.shardDir(shard), false).digest);
+        }
+        return parts.join("\u0000");
+    }
+    /** Cached, byte-stable context; rebuild when dirty, corrupted, day or source changed. */
     async ensureContext(reason) {
         const today = dayKey(this.now());
         const sharedSignature = await this.sharedSourceSignature();
+        const localSignature = this.localSourceSignature();
         const seq=await this.store.getSeq();
         const snapshot = this.session.snapshot;
         const boundary = Math.min(snapshot?.earliestValidTo ?? Infinity, snapshot?.nextValidFrom ?? Infinity);
-        const dirty = this.now() >= boundary || seq !== this.session.contextSeq || this.config.readOnly || this.session.contextDirty || !this.session.snapshot || this.session.date !== today || (sharedSignature !== null && sharedSignature !== this.session.sharedSignature);
+        const snapshotIntegrity = snapshot && typeof snapshot.text === "string" && Array.isArray(snapshot.ids)
+            ? sha256Hex(JSON.stringify([snapshot.text, snapshot.ids]))
+            : null;
+        const snapshotCorrupted = Boolean(snapshot && snapshotIntegrity !== this.session.snapshotSha);
+        const dirty = snapshotCorrupted || localSignature === null || localSignature !== this.session.localSourceSignature || this.now() >= boundary || seq !== this.session.contextSeq || this.config.readOnly || this.session.contextDirty || !this.session.snapshot || this.session.date !== today || (sharedSignature !== null && sharedSignature !== this.session.sharedSignature);
         if (!dirty && this.session.snapshot)
-            return this.session.snapshot;
+            return { ...this.session.snapshot, ids: this.session.snapshot.ids.slice() };
         const effective = reason ?? this.session.pendingReason ?? "session_start";
         const block = this.config.readOnly ? await stableRead(this.store,this.config.sharedDir,()=>this.retriever.buildContext(effective)) : await this.retriever.buildContext(effective);
         this.session.contextSeq=seq;
-        this.session.snapshot = block;
+        const stored = { ...block, ids: Array.isArray(block.ids) ? block.ids.slice() : [] };
+        this.session.snapshot = stored;
+        this.session.snapshotSha = sha256Hex(JSON.stringify([stored.text, stored.ids]));
+        this.session.localSourceSignature = localSignature;
         this.session.contextDirty = false;
         this.session.sharedSignature = sharedSignature;
         this.session.pendingReason = null;
@@ -235,7 +259,7 @@ export class HarnMem {
         if (effective === "memory_write" || effective === "manual" || effective === "day_rollover" || effective === "compaction") {
             await this.auditInjection(block);
         }
-        return block;
+        return { ...stored, ids: stored.ids.slice() };
     }
     /** Adapter calls this after the model itself wrote a memory this turn. */
     noteModelWrite(covered = []) {
@@ -441,6 +465,10 @@ export class HarnMem {
         const shard = scope === "shared" ? {scope,name:scope} : this.shardFor(scope, projectId);
         const sensitive = input.sensitive === true;
         if (input.validTo!=null && !Number.isSafeInteger(input.validTo)) throw Error('validTo must be epoch milliseconds');
+        if (input.relation !== undefined || input.relations !== undefined ||
+            input.extra?.relation !== undefined || input.extra?.relations !== undefined) {
+            throw Object.assign(Error('ERR_BARE_RELATION_FORBIDDEN: bare relation/relations field is forbidden; express relationships in content as a complete sentence with an exact wikilink ([[path:line]], [[session#seq]], or [[mem_id]])'), { code: 'ERR_BARE_RELATION_FORBIDDEN' });
+        }
         validatePool(input.pool);
         const normalized = {
             ...input,
@@ -553,6 +581,7 @@ export class HarnMem {
             status: "active",
             created: now,
             updated: now,
+            contentCommittedAt: now,
             lastUsed: undefined,
             usedCount: 0,
             validFrom: now,
@@ -572,7 +601,10 @@ export class HarnMem {
         // Only the caller can name predecessors. Similarity never enters this list.
 
         if (proposed) {
-            record = {...proposed, ...literalFields(input.title,input.description,truncated), sensitive: Boolean(proposed.sensitive || sensitive), updated: now,
+            const proposedContentAt = Number.isFinite(proposed.contentCommittedAt)
+                ? proposed.contentCommittedAt
+                : (Number.isFinite(proposed.updated) ? proposed.updated : proposed.created);
+            record = {...proposed, ...literalFields(input.title,input.description,truncated), sensitive: Boolean(proposed.sensitive || sensitive), contentCommittedAt: proposedContentAt, updated: now,
                 aliases: aliasesOf([...(proposed.aliases ?? []), ...normalized.aliases]),
                 evidenceRefs: evidenceRefs([...(proposed.evidenceRefs ?? []), ...normalized.evidenceRefs]),
                 links: uniqueStrings([...(proposed.links ?? []), ...validLinks])};
@@ -672,7 +704,10 @@ export class HarnMem {
             if (existing?.record.supersededBy) return {id, ok:false};
             if (existing && existing.record.status !== "archived") return {id, ok: false};
             if (existing?.record.status === "archived") {
-                const restored = { ...existing.record, status: "active", updated: this.now() };
+                const existingContentAt = Number.isFinite(existing.record.contentCommittedAt)
+                    ? existing.record.contentCommittedAt
+                    : (Number.isFinite(existing.record.updated) ? existing.record.updated : existing.record.created);
+                const restored = { ...existing.record, status: "active", contentCommittedAt: existingContentAt, retiredAt: undefined, updated: this.now() };
                 // 恢复也是一次重新上架，同样要过规矩池闸门，否则旧规矩会无告警地重新挤进来。
                 const restoreWarnings = [];
                 await this.applyRulePoolGate(restored, restored.project, restoreWarnings);
@@ -692,11 +727,10 @@ export class HarnMem {
         try { raw = new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(original); }
         catch { return reject('ERR_RESTORE_ENCODING'); }
         if (!Buffer.from(raw,'utf8').equals(original)) return reject('ERR_RESTORE_ENCODING');
-        const { parseFrontmatter, recordFromFrontmatter } = await import('./frontmatter.js');
-        const parsed = parseFrontmatter(raw);
-        if (parsed.noFrontmatter || parsed.errors?.length) return reject('ERR_RESTORE_UNPARSEABLE');
-        if (parsed.data.id !== id) return reject('ERR_RESTORE_ID_MISMATCH');
-        const record = recordFromFrontmatter(parsed.data, parsed.body, id, this.now());
+        const { parseStoredRecord } = await import('./frontmatter.js');
+        let record;
+        try { ({record} = parseStoredRecord(original,id,this.now())); }
+        catch (error) { return reject(error.field==='id' ? 'ERR_RESTORE_ID_MISMATCH' : 'ERR_RESTORE_UNPARSEABLE'); }
         if (record.supersededBy || record.status === 'superseded') return {id, ok:false};
         const shard = this.shardFor(record.scope, record.project ?? undefined);
         const target = await readBytes(this.store.recordPath(shard,id));
@@ -706,6 +740,10 @@ export class HarnMem {
         }
         if (await this.store.findRecord(id,true)) return reject('ERR_RESTORE_TARGET_CONFLICT');
         record.status = 'active';
+        record.contentCommittedAt = Number.isFinite(record.contentCommittedAt)
+            ? record.contentCommittedAt
+            : (Number.isFinite(record.updated) ? record.updated : record.created);
+        record.retiredAt = undefined;
         record.updated = this.now();
         const restoreWarnings = [];
         await this.applyRulePoolGate(record, record.project, restoreWarnings);
@@ -719,16 +757,36 @@ export class HarnMem {
     }
     // ---------------------------------------------------------------- read side
     async search(opts) {
+        noteDreamRead(this.store.home,'dreamReads');
+        const retries=this.config.governance?.dreamReadRetryCount??4;
+        const budget=this.config.governance?.dreamReadRetryBudgetMs??250;
+        const deadline=performance.now()+budget;
+        for(let attempt=0;;attempt++){
+            try{return await this.searchOnce(opts);}catch(error){
+                if(error?.code!=='DREAM_PUBLICATION_IN_FLIGHT')throw error;
+                if(!attempt)noteDreamRead(this.store.home,'dreamRetried');
+                const delay=Math.min(10*2**attempt,50);
+                if(attempt>=retries || performance.now()+delay>deadline){noteDreamRead(this.store.home,'dreamExhausted');error.message='暂时不可用，记忆正在提交，请按原时点重试';throw error;}
+                await new Promise(resolve=>setTimeout(resolve,delay));
+                if(performance.now()>deadline){noteDreamRead(this.store.home,'dreamExhausted');error.message='暂时不可用，记忆正在提交，请按原时点重试';throw error;}
+            }
+        }
+    }
+    async searchOnce(opts) {
         const started = performance.now();
-        const result = this.config.readOnly || Number.isFinite(opts?._searchClock)
-            ? await stableRead(this.store, this.config.sharedDir, () => this.retriever.search(opts))
-            : await this.retriever.search(opts);
+        const observer = opts?._onRetrievalCandidates;
+        let observed;
+        const searchOpts = typeof observer === 'function' ? {...opts,_onRetrievalCandidates:rows=>{ observed=rows; }} : opts;
+        const result = this.config.readOnly || Number.isFinite(opts?._searchClock) || opts?.asOf !== undefined
+            ? await stableRead(this.store, this.config.sharedDir, () => { observed=undefined; return this.retriever.search(searchOpts); },parseAsOfSafe(opts?.asOf,Infinity))
+            : await this.retriever.search(searchOpts);
+        if (observed) try { observer(observed); } catch { /* Observations are not inputs. */ }
         if (!this.config.readOnly) await this.autoFlushUsage();
         noteTiming(this.store.home, 'search', performance.now() - started);
         return result;
     }
     async read(id, opts = {}) {
-        return stableRead(this.store,this.config.sharedDir,()=>this.retriever.read(id,opts));
+        return stableRead(this.store,this.config.sharedDir,()=>this.retriever.read(id,opts),parseAsOfSafe(opts.asOf,Infinity));
     }
     async retire(opts) {
         writable(this.config);
@@ -768,17 +826,21 @@ export class HarnMem {
         return this.store.exclusive(() => this._stats());
     }
     async _stats() {
-        const shards = await this.store.listShards();
+        const shards = await this.store.listShards(true);
         const shardStats = [];
         let totalBytes = 0;
-        let duplicateCandidates = 0;
+        const sharedErrors = [];
+        const shared = sharedRecords(this.config.sharedDir,false,this.store,sharedErrors);
+        let privateUnreadable = 0;
+        let duplicateCandidates = countDuplicateCandidates(shared);
         let orphanTotal = 0;
         const anchors = anchorCounts();
         let userActive = 0;
         let projectActive = 0;
 
         for (const shard of shards) {
-            const { records } = await this.store.readShard(shard);
+            const {records,errors} = await this.store.readShard(shard,true);
+            privateUnreadable += errors.length;
             let bytes = 0;
             for (const record of records)
                 bytes += Buffer.byteLength(record.content, "utf8");
@@ -846,7 +908,8 @@ export class HarnMem {
             home: this.store.home,
             project: this.project.id,
             shards: shardStats,
-            ...(this.config.sharedDir ? {layers:{private:shardStats.reduce((n,s)=>n+s.total,0), shared:sharedRecords(this.config.sharedDir).length}} : {}),
+            ...(this.config.sharedDir ? {layers:{private:shardStats.reduce((n,s)=>n+s.total,0), shared:shared.length}} : {}),
+            sourceReads: {complete: privateUnreadable + sharedErrors.length === 0, privateUnreadable, sharedUnreadable: sharedErrors.length},
             index: {
                 seq,
                 builtAt: indexBuiltAt || (manifest?.builtAt ?? 0),
@@ -951,11 +1014,7 @@ export class HarnMem {
         return covered;
     }
     /**
-     * Persisted session journal for one session id, oldest first (bounded to the
-     * last 200 messages). Adapters use it to rehydrate a process-local transcript
-     * after a restart: DSH resumes a session in a new process without replaying
-     * earlier events, so the digest would otherwise never reach the extraction
-     * gates (N2 quit path).
+     * Read the authorized source window; sessions/ is only a redacted projection.
      */
     async readSessionJournal(sessionId = this.session.id, source) {
         return this.store.readSessionTranscript(this.config.harness, sessionId, source);
@@ -1010,13 +1069,13 @@ export class HarnMem {
             if (input.sourceRebuildable && this.config.llm && !this.config.readOnly && this.config.write?.autoExtract && !input.skipExtract
                 && messages.filter((message) => message.role === "user" && message.text.trim().length > 0).length < (this.config.write.minUserMessages ?? 3))
                 return skip("too_few_messages");
-            if (messages.length > 0) {
+            if (messages.length > 0 && this.config.harness !== 'dsh' && !input.sourceRebuildable) {
                 await this.store.appendSession({
                     harness: this.config.harness,
                     sessionId: input.sessionId ?? this.session.id,
                     cwd: input.cwd ?? this.config.cwd,
-                    messages: messages.slice(-200),
-                });
+                    messages,
+                }).catch(() => {}); // Disposable projection; not an extraction checkpoint.
             }
             await this.autoFlushUsage();
             const write = this.config.write;
@@ -1076,7 +1135,9 @@ export class HarnMem {
                 projectName: this.project.name,
                 date: this.session.date,
             });
-            const { records: extracted, responseStatus, elapsedMs, maxTokens: usedMaxTokens, digestChars, model } = extractionResult;
+            const { records: extracted, responseStatus, elapsedMs, maxTokens: usedMaxTokens, digestChars, model,
+                promptSha256, promptSource, promptChars, promptVersion, promptAssetPath,
+                legacyPromptIgnored, ignoredAssetSha256, ignoredAssetPath } = extractionResult;
             const cost = {
                 ...(extractionResult.inputCount === undefined ? {} : {
                     inputCount: extractionResult.inputCount, passedCount: extractionResult.passedCount,
@@ -1086,6 +1147,12 @@ export class HarnMem {
                 ...(usedMaxTokens === undefined ? {} : { maxTokens: usedMaxTokens }),
                 ...(digestChars === undefined ? {} : { digestChars }),
                 ...(model === undefined ? {} : { model }),
+                ...(promptSha256 === undefined ? {} : { promptSha256 }),
+                ...(promptSource === undefined ? {} : { promptSource }),
+                ...(promptChars === undefined ? {} : { promptChars }),
+                ...(promptVersion === undefined ? {} : { promptVersion }),
+                ...(promptAssetPath === undefined ? {} : { promptAssetPath }),
+                ...(legacyPromptIgnored ? { legacyPromptIgnored: true, ignoredAssetSha256, ignoredAssetPath } : {}),
             };
             // A truncated payload is all-or-nothing: even when a JSON prefix parsed,
             // nothing is written, so a retry cannot double-write half a batch.
@@ -1246,6 +1313,12 @@ export class HarnMem {
                 ...(Number.isFinite(error?.maxTokens) ? { maxTokens: error.maxTokens } : {}),
                 ...(Number.isFinite(error?.digestChars) ? { digestChars: error.digestChars } : {}),
                 ...(typeof error?.model === 'string' ? { model: error.model } : {}),
+                ...(typeof error?.promptSha256 === 'string' ? { promptSha256: error.promptSha256 } : {}),
+                ...(typeof error?.promptSource === 'string' ? { promptSource: error.promptSource } : {}),
+                ...(Number.isSafeInteger(error?.promptChars) ? { promptChars: error.promptChars } : {}),
+                ...(Number.isSafeInteger(error?.promptVersion) ? { promptVersion: error.promptVersion } : {}),
+                ...(typeof error?.promptAssetPath === 'string' ? { promptAssetPath: error.promptAssetPath } : {}),
+                ...(error?.legacyPromptIgnored ? { legacyPromptIgnored: true, ignoredAssetSha256: error.ignoredAssetSha256, ignoredAssetPath: error.ignoredAssetPath } : {}),
             };
             if (error?.code === "UNKNOWN_PROVIDER")
                 return { ...skip(`unknown_provider: ${error.message}`), ...cost };
@@ -1295,6 +1368,12 @@ export class HarnMem {
                 ...(result.maxTokens === undefined ? {} : { maxTokens: result.maxTokens }),
                 ...(result.digestChars === undefined ? {} : { digestChars: result.digestChars }),
                 ...(result.model ? { model: result.model } : {}),
+                ...(result.promptSha256 ? { promptSha256: result.promptSha256 } : {}),
+                ...(result.promptSource ? { promptSource: result.promptSource } : {}),
+                ...(result.promptChars === undefined ? {} : { promptChars: result.promptChars }),
+                ...(result.promptVersion === undefined ? {} : { promptVersion: result.promptVersion }),
+                ...(result.promptAssetPath ? { promptAssetPath: result.promptAssetPath } : {}),
+                ...(result.legacyPromptIgnored ? { legacyPromptIgnored: true, ignoredAssetSha256: result.ignoredAssetSha256, ignoredAssetPath: result.ignoredAssetPath } : {}),
                 added: result.added.length,
                 updated: result.updated.length,
                 merged: result.merged.length,
@@ -1455,20 +1534,20 @@ function parseObservedAt(content) {
     const ts = Date.parse(`${match[1]}T12:00:00Z`);
     return Number.isFinite(ts) ? ts : null;
 }
-function countDuplicateCandidates(records) {
-    let count = 0;
-    const active = records.filter((record) => record.status === "active");
-    for (let i = 0; i < active.length && i < 200; i++) {
-        for (let j = i + 1; j < active.length && j < i + 20; j++) {
-            const a = active[i];
-            const b = active[j];
-            if (!a.description || !b.description)
-                continue;
-            if (a.title === b.title || a.description === b.description)
-                count++;
-        }
+export function countDuplicateCandidates(records) {
+    const titles = new Map(), descriptions = new Map(), both = new Map();
+    function previous(map,key) {
+        if (!key) return 0;
+        const count = map.get(key) ?? 0;
+        map.set(key,count+1);
+        return count;
     }
-    return count;
+    let pairs=0;
+    for (const record of records) if (record.status==='active') {
+        pairs += previous(titles,record.title) + previous(descriptions,record.description);
+        if (record.title && record.description) pairs -= previous(both,JSON.stringify([record.title,record.description]));
+    }
+    return pairs;
 }
 function requireEvidence(input) {
     if (!evidenceRefs(input.evidenceRefs).length && !validException(input.anchorException))

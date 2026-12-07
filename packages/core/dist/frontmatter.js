@@ -1,3 +1,5 @@
+import {readHeader,readRecordEnvelope,parseSource} from './validator.js';
+import {isDeepStrictEqual} from 'node:util';
 import { poolOf } from './pool.js';
 import { validException, evidenceRefs, aliasesOf } from "./metadata.js";
 import { normalizeNewlines } from "./util.js";
@@ -22,6 +24,8 @@ const FIELD_ORDER = [
     "status",
     "created",
     "updated",
+    "content_committed_at",
+    "retired_at",
     "last_used",
     "used_count",
     "valid_from",
@@ -56,128 +60,8 @@ function splitFrontmatter(raw) {
 }
 /** Minimal YAML subset parser. */
 export function parseYamlSubset(yaml) {
-    const data = {};
-    const errors = [];
-    const lines = yaml.split("\n");
-    let i = 0;
-    const parseScalar = (input) => {
-        const value = input.trim();
-        if (value === "" || value === "null" || value === "~")
-            return null;
-        if (value === "true")
-            return true;
-        if (value === "false")
-            return false;
-        if (/^-?\d+(\.\d+)?$/.test(value))
-            return Number(value);
-        if (value.startsWith("[") && value.endsWith("]")) {
-            const inner = value.slice(1, -1).trim();
-            if (!inner)
-                return [];
-            return splitInline(inner).map((item) => parseScalar(item));
-        }
-        if (value.startsWith("{") && value.endsWith("}")) {
-            // Nested objects (e.g. source with migratedFrom) are serialized as compact
-            // JSON on a single line to keep the YAML subset parser simple. See
-            // valueToYamlLines("…nested object inside nested object").
-            try {
-                const parsed = JSON.parse(value);
-                if (parsed && typeof parsed === "object")
-                    return parsed;
-            }
-            catch {
-                // fall through: keep the raw string for malformed/legacy values
-            }
-        }
-        if (value.startsWith('"') && value.endsWith('"')) {
-            // Double-quoted values are JSON.stringify output: parse the full escape
-            // set (\n, \t, \u…) exactly. Fall back to the legacy partial unescape for
-            // malformed/legacy literals.
-            try {
-                return JSON.parse(value);
-            }
-            catch {
-                return value.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
-            }
-        }
-        if (value.startsWith("'") && value.endsWith("'")) {
-            return value.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
-        }
-        return value;
-    };
-    const splitInline = (input) => {
-        const out = [];
-        let cur = "";
-        let quote = null;
-        for (const ch of input) {
-            if (quote) {
-                cur += ch;
-                if (ch === quote)
-                    quote = null;
-                continue;
-            }
-            if (ch === '"' || ch === "'") {
-                quote = ch;
-                cur += ch;
-                continue;
-            }
-            if (ch === ",") {
-                out.push(cur.trim());
-                cur = "";
-                continue;
-            }
-            cur += ch;
-        }
-        if (cur.trim())
-            out.push(cur.trim());
-        return out;
-    };
-    while (i < lines.length) {
-        const line = lines[i] ?? "";
-        i++;
-        if (!line.trim() || line.trimStart().startsWith("#"))
-            continue;
-        const match = /^([A-Za-z0-9_][A-Za-z0-9_.-]*):(.*)$/.exec(line);
-        if (!match) {
-            errors.push(`line ${i}: not a key:value line: ${line.slice(0, 120)}`);
-            continue;
-        }
-        const key = match[1];
-        const rest = (match[2] ?? "").trim();
-        if (rest === "") {
-            // nested map (one level) or block array
-            const nested = {};
-            const list = [];
-            let sawList = false;
-            while (i < lines.length) {
-                const next = lines[i] ?? "";
-                if (!/^\s+/.test(next))
-                    break;
-                i++;
-                const trimmed = next.trim();
-                if (!trimmed || trimmed.startsWith("#"))
-                    continue;
-                if (trimmed.startsWith("- ")) {
-                    sawList = true;
-                    list.push(parseScalar(trimmed.slice(2)));
-                    continue;
-                }
-                const kv = /^([A-Za-z0-9_][A-Za-z0-9_.-]*):(.*)$/.exec(trimmed);
-                if (!kv) {
-                    errors.push(`line ${i}: bad nested entry: ${trimmed.slice(0, 120)}`);
-                    continue;
-                }
-                nested[kv[1]] = parseScalar(kv[2] ?? "");
-            }
-            data[key] = sawList ? list : nested;
-            continue;
-        }
-        if (key === "triggers" || key === "aliases" || key === "evidenceRefs") {
-            try { data[key] = JSON.parse(rest); continue; } catch { /* legacy YAML subset */ }
-        }
-        data[key] = parseScalar(rest);
-    }
-    return { data, errors };
+    try { return {data:{...readHeader(yaml,'record')}, errors:[]}; }
+    catch (err) { return {data:{},errors:[err.message]}; }
 }
 // Retain the storage envelope separately from the normalized read-side body.
 // The symbol survives metadata-only spreads but never enters indexes or JSON.
@@ -187,74 +71,51 @@ export function exactBody(record) {
     if (!storage || storage.id !== record.id || storage.content !== record.content) return record.content;
     return storage.body;
 }
+// Reuse the exact source envelope. Only the changed span takes bytes from the proposal.
+export function replaceDreamBody(before, next) {
+    const storage = before[storageBody];
+    if (!storage || storage.id !== before.id || storage.content !== before.content) throw Error('missing source envelope');
+    const tail = storage.tail;
+    const source = normalizeNewlines(tail);
+    const prefix = source.match(/^\n*/)[0];
+    const suffix = source.slice(source.trimEnd().length);
+    const old = source.slice(prefix.length, source.length - suffix.length);
+    const updated = normalizeNewlines(next.content).replace(/^\n+/, '').trimEnd();
+    let left = 0, right = 0;
+    while (left < old.length && left < updated.length && old[left] === updated[left]) left++;
+    while (right < old.length-left && right < updated.length-left && old.at(-1-right) === updated.at(-1-right)) right++;
+    const offsets = [0];
+    for (let i=0;i<tail.length;) { i+=tail.startsWith('\r\n',i)?2:1; offsets.push(i); }
+    const start = offsets[prefix.length+left], end = offsets[prefix.length+old.length-right];
+    const replacement = updated.slice(left,updated.length-right).replaceAll('\n',storage.eol);
+    const revised = tail.slice(0,start)+replacement+tail.slice(end);
+    const data = {};rememberStorageBody(data,revised,storage.eol);
+    const content=normalizeNewlines(revised).trimEnd();
+    return {...next,content,[storageBody]:{...data[storageBody],id:before.id,content}};
+}
 export function parseFrontmatter(raw) {
     const { yaml, body, hadMarker } = splitFrontmatter(raw);
     if (!hadMarker)
         return { data: {}, body, noFrontmatter: true, errors: [] };
     const { data, errors } = parseYamlSubset(yaml);
     const marker = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(raw);
-    if (marker) {
-        const tail = raw.slice(marker[0].length);
-        const eol = marker[0].endsWith('\r\n') ? '\r\n' : '\n';
-        // Strip exactly the separator and final writer newline, never source whitespace.
-        let literal = tail.startsWith(eol) ? tail.slice(eol.length) : tail;
-        if (literal.endsWith(eol)) literal = literal.slice(0,-eol.length);
-        data[storageBody] = {tail, eol, body:literal};
-    }
+    if (marker) rememberStorageBody(data,raw.slice(marker[0].length),marker[0].endsWith('\r\n') ? '\r\n' : '\n');
     return { data, body, noFrontmatter: false, errors };
 }
-function needsQuote(value) {
-    if (value === "")
-        return true;
-    if (value.includes("\n") || value.includes("\r"))
-        return true;
-    if (/^[\s]|[\s]$/.test(value))
-        return true;
-    if (/^[-?:,[\]{}#&*!|>'"%@`]/.test(value))
-        return true;
-    if (value.includes(": ") || value.includes(" #"))
-        return true;
-    if (value === "true" || value === "false" || value === "null" || value === "~")
-        return true;
-    if (/^-?\d+(\.\d+)?$/.test(value))
-        return true;
-    return false;
+function rememberStorageBody(data,tail,eol) {
+    // Strip exactly the separator and final writer newline, never source whitespace.
+    let literal = tail.startsWith(eol) ? tail.slice(eol.length) : tail;
+    if (literal.endsWith(eol)) literal = literal.slice(0,-eol.length);
+    data[storageBody] = {tail, eol, body:literal};
 }
-function scalarToYaml(value) {
-    if (value === null || value === undefined)
-        return "null";
-    if (typeof value === "boolean")
-        return value ? "true" : "false";
-    if (typeof value === "number")
-        return Number.isFinite(value) ? String(value) : "null";
-    if (typeof value === "string")
-        return needsQuote(value) ? JSON.stringify(value) : value;
-    if (Array.isArray(value))
-        return `[${value.map((v) => scalarToYaml(v)).join(", ")}]`;
-    return JSON.stringify(value);
+/** Read persisted record bytes, rejecting malformed sources before applying defaults. */
+export function parseStoredRecord(raw,id,now=0) {
+    const {text,data,body:tail} = readRecordEnvelope(raw,id);
+    const end = text.length-tail.length;
+    rememberStorageBody(data,tail,text.slice(end-2,end)==='\r\n' ? '\r\n' : '\n');
+    const body = normalizeNewlines(tail);
+    return {body,record:recordFromFrontmatter(data,body,id,now)};
 }
-function valueToYamlLines(key, value) {
-    if (Array.isArray(value)) {
-        if (value.length === 0)
-            return [`${key}: []`];
-        const allScalar = value.every((v) => v === null || typeof v !== "object");
-        if (allScalar)
-            return [`${key}: ${scalarToYaml(value)}`];
-        return [`${key}:`, ...value.map((v) => `  - ${scalarToYaml(v)}`)];
-    }
-    if (value && typeof value === "object") {
-        const entries = Object.entries(value).filter(([, v]) => v !== undefined);
-        if (entries.length === 0)
-            return [`${key}: {}`];
-        if (entries.every(([, v]) => v === null || typeof v !== "object")) {
-            return [`${key}:`, ...entries.map(([k, v]) => `  ${k}: ${scalarToYaml(v)}`)];
-        }
-        // nested object inside nested object: serialize compressed JSON to keep the parser simple
-        return [`${key}: ${JSON.stringify(value)}`];
-    }
-    return [`${key}: ${scalarToYaml(value)}`];
-}
-/** Serialize a MemoryRecord into a markdown file with canonical frontmatter. */
 export function validateExtra(extra, nested = false) {
     if (extra === undefined || extra === null) return;
     if (Array.isArray(extra)) { for (const item of extra) validateExtra(item,true); return; }
@@ -286,6 +147,8 @@ export function serializeRecord(record) {
         status: record.status,
         created: record.created,
         updated: record.updated,
+        content_committed_at: Number.isFinite(record.contentCommittedAt) ? record.contentCommittedAt : undefined,
+        retired_at: Number.isFinite(record.retiredAt) ? record.retiredAt : undefined,
         last_used: record.lastUsed,
         used_count: record.usedCount,
         valid_from: record.validFrom,
@@ -323,16 +186,22 @@ export function serializeRecord(record) {
         const value = data[key];
         if (value === undefined)
             continue;
-        if (key === "triggers" || key === "aliases" || key === "evidenceRefs" || key === "core_identity_v1")
-            lines.push(`${key}: ${JSON.stringify(value)}`);
-        else
-            lines.push(...valueToYamlLines(key, value));
+        lines.push(key + ': ' + JSON.stringify(value));
     }
     const storage = record[storageBody];
-    if (storage?.id === record.id && storage.content === record.content)
-        return lines.join('\n') + '\n---' + storage.eol + storage.tail;
-    lines.push("---", "", record.content, "");
-    return lines.join("\n");
+    const raw = storage?.id === record.id && storage.content === record.content
+        ? lines.join('\n') + '\n---' + storage.eol + storage.tail
+        : [...lines, '---', '', record.content, ''].join('\n');
+    let parsed;
+    try { parsed = parseSource(Buffer.from(raw), record.id, record.project); }
+    catch(cause){throw Object.assign(Error('record validation failed: '+record.id+' '+cause.message,{cause}),{code:'ERR_FRONTMATTER_CONTRACT'});}
+    for (const key of keys) {
+        if(data[key] === undefined) continue;
+        if (!isDeepStrictEqual(parsed.data[key], data[key]) && !((typeof data[key]==='object' && data[key]!==null) && isDeepStrictEqual(parsed.data[key], JSON.parse(JSON.stringify(data[key])))))
+            throw Error('record roundtrip mismatch: ' + record.id + ' field=' + key);
+    }
+    if(Buffer.from(raw).toString('utf8')!==raw) throw Error('invalid Unicode record: '+record.id);
+    return raw;
 }
 function asString(value, fallback = "") {
     if (typeof value === "string")
@@ -412,6 +281,8 @@ export function recordFromFrontmatter(data, body, fallbackId, now) {
         status,
         created,
         updated,
+        ...(data["content_committed_at"] === undefined || data["content_committed_at"] === null ? {} : { contentCommittedAt: asNumber(data["content_committed_at"], undefined) }),
+        ...(data["retired_at"] === undefined || data["retired_at"] === null ? {} : { retiredAt: asNumber(data["retired_at"], undefined) }),
         lastUsed: data["last_used"] === undefined || data["last_used"] === null ? undefined : asNumber(data["last_used"], 0),
         usedCount: asNumber(data["used_count"], 0),
         validFrom,

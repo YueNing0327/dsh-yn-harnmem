@@ -27,9 +27,9 @@ export function checkPrimeReceipt(receipt, candidate, runId, index) {
   return receipt;
 }
 
-export function createDreamPrimeRunner({ writer, authorExec, review, model, loadOriginal }) {
+export function createDreamPrimeRunner({ writer, authorExec, review, model, backup, reviewRoute, loadOriginal }) {
   if (!writer || !['preflight','stage','audit'].every(k => typeof writer[k] === 'function') || !authorExec ||
-      typeof review !== 'function' || typeof model?.draft !== 'function' || typeof model.route !== 'string' ||
+      typeof review !== 'function' || typeof model?.draft !== 'function' || typeof model.route !== 'string' || typeof reviewRoute !== 'string' || !reviewRoute ||
       (loadOriginal != null && typeof loadOriginal !== 'function')) throw Error('dream_prime_runner_configuration');
   return Object.freeze({ async run({ candidates, runId, signal, assertLease } = {}) {
     if (!Array.isArray(candidates) || !candidates.length || candidates.length > 20) throw Error('dream_prime_missing_or_invalid_candidates');
@@ -54,13 +54,17 @@ export function createDreamPrimeRunner({ writer, authorExec, review, model, load
         const loaded = await loadOriginal(original.id);
         if (!loaded || original.content !== loaded.content) throw Error('dream_prime_original_mismatch');
       }
-      let summary = null;
+      let summary = null, drafting=model;
       if (['near_merge','hot_rewrite','pending_merge'].includes(candidate.type)) {
-        summary = await model.draft({ type: candidate.type, originals: pre.originals, signal });
+        const request={type:candidate.type,originals:pre.originals,signal};
+        try {summary=await drafting.draft(request);} catch(error){
+          if(!backup || error?.code!=='ROUTE_UNAVAILABLE')throw error;
+          await check();drafting=backup;summary=await drafting.draft(request);
+        }
         if (summary === null) { results.push({ status: 'needs_review' }); continue; }
       }
       signal?.throwIfAborted();
-      const staged = await writer.stage(authorExec, { candidate, route: model.route, runId, summary, originalDigests: pre.originals.map(r => hashPrime(r.content)) }, check);
+      const staged = await writer.stage(authorExec, { candidate, route: reviewRoute, runId, summary, originalDigests: pre.originals.map(r => hashPrime(r.content)) }, check);
       if (staged.status !== 'staged') { results.push(staged); continue; }
       const audited = await writer.audit(authorExec, staged.draftId);
       if (audited.status !== 'audited') { results.push(audited); continue; }

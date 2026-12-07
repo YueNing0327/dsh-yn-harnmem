@@ -30,10 +30,10 @@ import { basename, join, relative } from "node:path";
 import { DEFAULT_BUDGET, DEFAULT_CONFIG, budgetOf, loadConfig } from "./config.js";
 import { parseIndexCache, committedView, stableRead } from './committed-view.js';
 import { sharedRecords, sharedIndex } from "./shared-layer.js";
-import { indexLine, parseFrontmatter, recordFileName, recordFromFrontmatter } from "./frontmatter.js";
+import { indexLine, parseFrontmatter, parseStoredRecord, recordFileName } from "./frontmatter.js";
 import { renderHotContextSync } from "./hot-context.js";
 import { loadProjects } from "./project.js";
-import { Store, shardKey } from "./store.js";
+import { Store, shardKey, renderMemoryIndex } from "./store.js";
 import { estimateTokens, readJson, readTextIfExists, resolveHome, truncateText } from "./util.js";
 /** Default shard cache TTL: long enough to dedupe one request, short enough to stay live. */
 const DEFAULT_CACHE_TTL_MS = 250;
@@ -166,7 +166,7 @@ export class MemoryInspector {
         const errors = [];
         const loaded = await Promise.all(files.map(async (file) => {
             try {
-                return { file, raw: view.text(join(dir,file)) };
+                return { file, raw: view.bytes(join(dir,file)) };
             }
             catch (error) {
                 errors.push({ file, message: messageOf(error) });
@@ -178,34 +178,25 @@ export class MemoryInspector {
         for (const item of loaded) {
             if (!item)
                 continue;
-            const parsed = parseFrontmatter(item.raw);
-            let record;
             try {
-                record = recordFromFrontmatter(parsed.data, parsed.body, basename(item.file, ".md"), 0);
+                const {record} = parseStoredRecord(item.raw,basename(item.file,'.md'));
+                records.push(record);
+                sizes.set(record.id,item.raw.length);
+            } catch (error) {
+                errors.push({file:item.file, message:messageOf(error)});
             }
-            catch (error) {
-                errors.push({ file: item.file, message: messageOf(error) });
-                continue;
-            }
-            if (!record.id)
-                record.id = basename(item.file, ".md");
-            for (const message of parsed.errors)
-                errors.push({ file: item.file, message });
-            records.push(record);
-            sizes.set(record.id, Buffer.byteLength(item.raw, "utf8"));
         }
         records.sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
-        const indexText = view.optional(this.#store.indexFile(shard));
+        const indexBytes = Buffer.byteLength(renderMemoryIndex(records).text);
         const snapshot = {
             shard,
             records,
             sizes,
             errors,
-            indexText,
             // Physical Markdown usage, independent of parse errors or duplicate IDs.
-            fileCount: files.length + Number(indexText !== null),
-            fileBytes: loaded.reduce((sum, item) => sum + (item ? Buffer.byteLength(item.raw, "utf8") : 0), 0) + (indexText ? Buffer.byteLength(indexText, "utf8") : 0),
-            indexBytes: indexText ? Buffer.byteLength(indexText, "utf8") : 0,
+            fileCount: files.length,
+            fileBytes: loaded.reduce((sum, item) => sum + (item ? Buffer.byteLength(item.raw, "utf8") : 0), 0),
+            indexBytes,
             seq, loadedAt: now,
         };
         if (!view.active) this.snapshots.set(key, snapshot);
@@ -745,8 +736,7 @@ export class MemoryInspector {
                 const text = lines.length ? lines.join("\n") + "\n" : "";
                 return { shard: "shared", label: "shared", path: "shared (in memory)", text, bytes: Buffer.byteLength(text, "utf8") };
             }
-            const lines = snapshot.records.filter(r => r.status === "active").map(indexLine);
-            const text = snapshot.indexText == null ? "" : ["# Memory Index", "", ...lines, ""].join("\n");
+            const {text} = renderMemoryIndex(snapshot.records);
             return {
                 shard: snapshot.shard.name,
                 label: this.labelOf(snapshot.shard, names),

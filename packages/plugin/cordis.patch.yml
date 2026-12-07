@@ -12,7 +12,7 @@
 # without being enforcement. tests/validator.test.mjs asserts that these three
 # lines appear verbatim here and equal the pin.
 #
-#   validator sha256  5bb9e092bb432f1f7d440bff31fccfcf805541917bf565457fedec6068f01725
+#   validator sha256  d0708c210449da6e584336b97572c8f9bea20494032bcc786ac31209eadf5475
 #   rules sha256      1e36f24fc917252026b2f612c6dfd602912eb9e3e6d9afc0abea504363dde430
 #   config digest     fbb75a61ac5aeac703838ca3302b87cbc183d20d9052aa613b6f54d3314d45c7
 
@@ -26,6 +26,8 @@
     - id: dsh-harnmem
       name: dsh-harnmem
       config:
+        dreamRoles: {}
+        dreamReaderDenyList: []
         governance:
           dreamSchedule: true
           dreamTime: "23:00"

@@ -122,23 +122,46 @@ export class SessionManager {
         const declared=context.modelInfo?.compat?.supportsMidConvoSystemMessages===true || context.modelSelection?.compat?.supportsMidConvoSystemMessages===true;
         const selection=context.modelSelection;
         // On a route change prepareCall runs after assembly. Reuse the admitted frame
-        // until the host reports the new route's update policy.
+        // only after verifying expiry, integrity and authorization against the live snapshot.
         const routeUnconfirmed=selection && recorded && (selection.provider!==recorded.provider || selection.model!==recorded.model);
         const degraded=modes.includes('in-history') || declared;
-        if(routeUnconfirmed && !degraded && previous?.generation===generation)return previous.text;
         if(degraded && !state.degradedReason)state.log.warn('snapshot.degraded',{reason:'in-history-provider'});
         state.degradedReason=degraded?'in-history-provider':null;
-        if(degraded && previous?.generation===generation)return previous.text;
+        const now=state.snapshot.clockNow();
         const text=this.currentHotText(agent);
-        state.promptFrame={generation,text};return text;
+        const currentBlock=state.snapshot.current?.block ?? null;
+        const currentIds=Array.isArray(currentBlock?.ids) ? currentBlock.ids : (state.coldIds ?? []);
+        const currentEarliestValidTo=currentBlock ? (currentBlock.earliestValidTo ?? null) : (state.coldEarliestValidTo ?? null);
+        const withheldOrCorrupt=state.snapshot.stagnation || state.snapshot.rebuild_required;
+        const previousExpired=previous?.earliestValidTo != null && now >= previous.earliestValidTo;
+        // Stable frames are reusable only while they still represent the admitted bytes.
+        // A first empty frame is not evidence that a newly primed frame should be hidden.
+        const sameFrame=previous?.text === text && previous?.ids?.length === currentIds.length &&
+            previous.ids.every((id, i) => id === currentIds[i]) && previous.earliestValidTo === currentEarliestValidTo;
+        const canReusePrevious=Boolean(
+            previous && !previous.withheld &&
+            previous.generation === generation &&
+            !withheldOrCorrupt &&
+            !previousExpired &&
+            sameFrame &&
+            (!state.sensitive || previous.sensitive === true)
+        );
+        if(routeUnconfirmed && !degraded && canReusePrevious)return previous.text;
+        if(degraded && canReusePrevious)return previous.text;
+        if(withheldOrCorrupt){
+            state.promptFrame={generation,text:'',earliestValidTo:null,ids:[],sensitive:state.sensitive,withheld:true};
+            return '';
+        }
+        state.promptFrame={generation,text,earliestValidTo:currentEarliestValidTo,ids:currentIds.slice(),sensitive:state.sensitive};
+        return text;
     }
     currentHotText(agent) {
         const state = this.forAgent(agent);
         if (!state)
             return "";
         const snapshot = state.snapshot.text();
-        // A primed nonempty block may now be withheld by its deadline. Wait for a fresh block.
-        if (snapshot !== "" || state.snapshot.current?.block.text)
+        // A primed nonempty block may now be withheld by its deadline or flagged for rebuild. Wait for a fresh block.
+        if (snapshot !== "" || state.snapshot.rebuild_required || state.snapshot.stagnation || state.snapshot.current?.block?.text)
             return snapshot;
         try {
             if (!this.core.HarnMem.supportsWorkspaceLayout) return '';
@@ -151,6 +174,8 @@ export class SessionManager {
                     toolPrefix: state.settings.toolPrefix,
                 },
             });
+            state.coldEarliestValidTo = cold.earliestValidTo ?? null;
+            state.coldIds = Array.isArray(cold.ids) ? cold.ids.slice() : [];
             const signature = JSON.stringify(cold.warnings ?? []);
             if (state.coldWarnings !== signature) {
                 state.coldWarnings = signature;
@@ -326,6 +351,11 @@ export class SessionManager {
             provider: route.provider,
             model: route.model,
             label: result.model ?? null,
+            promptSha256: result.promptSha256 ?? null,
+            promptSource: result.promptSource ?? null,
+            promptChars: Number.isSafeInteger(result.promptChars) ? result.promptChars : null,
+            promptAssetPath: result.promptAssetPath ?? null,
+            legacyPromptIgnored: result.legacyPromptIgnored === true,
             ...extra,
         };
         if (result.skipReason === 'truncated')
@@ -479,7 +509,7 @@ export class SessionManager {
             ...(typeof state.settings.extractLlm?.maxTokens === "number"
                 ? { extractLlm: { maxTokens: state.settings.extractLlm.maxTokens } }
                 : {}),
-            governance: { ...state.settings.governance, consolidateEveryWrites: state.settings.consolidateEveryWrites, autoArchive: state.settings.autoArchive, autoTrash: state.settings.autoTrash },
+            governance: { ...state.settings.governance, dreamReadRetryCount:state.settings.dreamReadRetryCount,dreamReadRetryBudgetMs:state.settings.dreamReadRetryBudgetMs, consolidateEveryWrites: state.settings.consolidateEveryWrites, autoArchive: state.settings.autoArchive, autoTrash: state.settings.autoTrash },
             log: (level, message, data) => {
                 if (level === "warn" || level === "error")
                     state.log.warn(message, data);

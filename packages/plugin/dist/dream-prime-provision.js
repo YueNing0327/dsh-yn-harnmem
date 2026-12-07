@@ -180,10 +180,10 @@ export function primeOwnerCommands({ owner, trust } = {}) {
  *
  * @returns {Promise<{select:Function, runner:object, owner:object, commands:object, close:Function}>}
  */
-export async function provisionDreamPrime({ home, ctx, provider, model, modelModule, modelRoots = [], env = process.env,
+export async function provisionDreamPrime({ home, ctx, routes, reviewTransport, modelModule, modelRoots = [], env = process.env,
   timeoutMs, domain, log, trust, identities, policy, privateKey, keyFile, allowKeyBootstrap = false } = {}) {
   if (typeof home !== 'string' || !home || typeof ctx?.get !== 'function' || typeof modelModule !== 'string' || !modelModule) throw Error('dream_prime_provision_configuration');
-  if (typeof provider !== 'string' || !provider || typeof model !== 'string' || !model) throw Error('dream_prime_provision_configuration');
+  if(typeof reviewTransport!=='function')throw Error('dream_prime_review_transport_unconfigured');
   // Every one of these is an authentication or authorisation input. None of them can be derived from the
   // home directory, the model route or the config file, so a missing one is a hard refusal rather than a
   // locally invented identity.
@@ -217,8 +217,8 @@ export async function provisionDreamPrime({ home, ctx, provider, model, modelMod
     identities,
     policy,
     ctx,
-    provider,
-    model,
+    routes,
+    reviewTransport,
     modelModule: realpathSync(modelModule),
     modelRoots,
     env,

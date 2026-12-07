@@ -14,7 +14,7 @@ export function packEvidence(obj,accept){if(!obj.sources?.length||accept(obj))re
  return {...base,[primaryCount]:Math.min(n,saved.length),sources:saved};}
 // Conservative byte-token upper bound for byte-fallback BPE (including cl100k):
 // each ordinary token consumes >=1 UTF-8 byte; count the entire exact JSON string.
-export function render(obj,q,isNote,v3=false){const maxChars=isNote?Math.min(v3?32768:4500,(v3?131072:5500)-q.chars):Infinity,maxBytes=Math.min(v3?32768:8000,(v3?131072:12000)-q.bytes);
+export function render(obj,q,isNote,v3=false,onPack){const maxChars=isNote?Math.min(v3?32768:4500,(v3?131072:5500)-q.chars):Infinity,maxBytes=Math.min(v3?32768:8000,(v3?131072:12000)-q.bytes);
  // A snippet may still be useful, but a further archive read needs a free window.
  if(q.windows>=4&&obj.next?.action==='read_sources')obj={...obj,next:{action:'stop',parameters:{},reason:'resource_limit'}};
  const fits=s=>s.length<=maxChars&&Buffer.byteLength(s)<=maxBytes;
@@ -27,4 +27,6 @@ export function render(obj,q,isNote,v3=false){const maxChars=isNote?Math.min(v3?
   while(!fits(s)&&list.length){list.pop();if(obj.next?.parameters?.handles){const set=new Set(list.flatMap(r=>r.handles??(r.handle?[r.handle]:[])));obj.next.parameters.handles=obj.next.parameters.handles.filter(h=>set.has(h));if(!obj.next.parameters.handles.length)obj.next={action:'stop',parameters:{},reason:'budget_exhausted'}}s=JSON.stringify(obj)}
  }
  if(!fits(s)){const closed=v3?JSON.stringify({status:'budget_exhausted',evidenceDecision:'unverifiable',verification:'目前无法核实',next:{action:'stop',parameters:{},reason:'budget_exhausted'}}):exhausted;s=fits(closed)?closed:fits(exhausted)?exhausted:'';}
- if(isNote)q.chars+=s.length;q.bytes+=material(s).tokenUpperBound;return s}
+ if(isNote)q.chars+=s.length;q.bytes+=material(s).tokenUpperBound;
+ if(onPack)try{onPack(s ? (JSON.parse(s).results??[]).map(r=>r.id) : [])}catch{}
+ return s}

@@ -29,6 +29,7 @@ export interface DshHarnMemConfig {
     sourceMaintenance?: boolean;
     sourceWrite?: boolean;
     shadow?: boolean;
+    retrievalTrace?: boolean;
     ruleTrigger?: boolean;
     homeLayout?: "per-workspace" | "shared";
     inject?: "snapshot" | "off";
@@ -60,6 +61,12 @@ export interface DshHarnMemConfig {
     /** Optional extraction-only route; empty keeps the session route. */
     extractLlm?: ExtractLlmSettings;
     dreamLlm?: ExtractLlmSettings;
+    dreamRoles?: Partial<Record<'dream'|'review'|'backup',{provider:string;model:string}>>;
+    dreamReaderDenyList?: string[];
+    dreamReadRetryCount?: number;
+    dreamReadRetryBudgetMs?: number;
+    dreamHistoryCount?: number;
+    dreamHistoryDays?: number;
     consolidateEveryWrites?: number;
     autoArchive?: boolean;
     autoTrash?: boolean;
@@ -80,6 +87,7 @@ export interface DshHarnMemConfig {
 /** Config after defaults and environment overrides. */
 export interface EffectiveSettings {
     shadow?: boolean;
+    retrievalTrace?: boolean;
     ruleTrigger?: boolean;
     homeLayout: "per-workspace" | "shared";
     inject: "snapshot" | "off";
@@ -131,6 +139,7 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
     allowExternalEvidence: Schema<boolean, boolean, "defined">;
     maxExternalRefs: Schema<number, number, "defined">;
     shadow: Schema<boolean>;
+    retrievalTrace: Schema<boolean>;
     homeLayout: Schema<"per-workspace" | "shared">;
     inject: Schema<"snapshot" | "off">;
     home: Schema<string, string, "defined">;
@@ -168,6 +177,7 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
     allowExternalEvidence: Schema<boolean, boolean, "defined">;
     maxExternalRefs: Schema<number, number, "defined">;
     shadow: Schema<boolean>;
+    retrievalTrace: Schema<boolean>;
     homeLayout: Schema<"per-workspace" | "shared">;
     inject: Schema<"snapshot" | "off">;
     home: Schema<string, string, "defined">;

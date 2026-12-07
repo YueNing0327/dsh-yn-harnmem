@@ -8,7 +8,7 @@ export function captureShard(dir, keepBytes = true) {
     let files;
     try { files = readdirSync(dir, { withFileTypes: true }); }
     catch (error) { if (error.code === 'ENOENT') files = []; else throw error; }
-    const names = files.filter(e => e.isFile() && e.name.endsWith('.md') && e.name !== 'MEMORY.md').map(e => e.name);
+    const names = files.filter(e => e.isFile() && e.name.endsWith('.md') && e.name !== 'MEMORY.md').map(e => e.name).sort();
     const hash = createHash('sha256');
     const bytes = keepBytes ? new Map() : null;
     for (const name of names) {

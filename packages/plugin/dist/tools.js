@@ -12,7 +12,7 @@ import { searchObservation, observeRead, observeWrite } from './shadow-session.j
 import {rawCandidates,readRawPage,rawSearchHealth} from './raw-channel.js';
 import {packCandidates} from './search-fusion.js';
 import { prepareQueryEvidence, finishQueryEvidence } from './query-evidence.js';
-import { fixedSearchWire } from './main-search-wire.js';
+import { fixedSearchWire, inspectWireDelivery } from './main-search-wire.js';
 import {renderRawStatus} from './raw-status.js';
 import { validateRefs, auditMemory, evidenceReport, noteSourceReader } from "./archive.js";
 import { dream } from "./dream.js";
@@ -238,6 +238,7 @@ function renderEvidence(report, readTool, header) {
     return lines;
 }
 
+import {dreamHealth,formatDream} from './dream-health.js';
 function renderStatus(stats) {
     const t = stats.timings;
     const ms = value => value == null ? '—' : value + ' ms';
@@ -245,6 +246,9 @@ function renderStatus(stats) {
     const lines = [
         `harnmem ${stats.version} · home ${stats.home} · project ${stats.project ?? "(none)"}`,
         ...(stats.layers ? ['private: '+stats.layers.private+' total', 'shared: '+stats.layers.shared+' total'] : []),
+        ...(stats.sourceReads?.complete === false ? [
+            'source stats incomplete: counts cover readable records only (privateUnreadable='+stats.sourceReads.privateUnreadable+' sharedUnreadable='+stats.sourceReads.sharedUnreadable+')',
+        ] : []),
         ...shards,
         ...(t ? [`search P50=${ms(t.searchP50Ms)} P95=${ms(t.searchP95Ms)} (n=${t.searchSamples}); last shard cold load=${ms(t.lastIndexColdLoadMs)}, rebuild=${ms(t.lastIndexRebuildMs)}`] : []),
         `index seq=${stats.index.seq} size=${stats.index.sizeBytes}B stale=${stats.index.stale} (manifest=${stats.index.manifestStale}, shard=${stats.index.shardStale}, content=${stats.index.contentStale})`,
@@ -404,7 +408,7 @@ export async function registerTools(deps) {
         define({
             name: t("write"),
             output: stringOutput,
-            description: `Store one durable HarnMem memory (preference, lesson, decision, project fact). Exact duplicates can merge. Inferred relations return NEW with a link and suggestion. If you confirm a revision, supply the proposalId and supersedes:[targetId]. For a merge suggestion keep both or merge manually. Use ${t("search")} to look for existing ids.`,
+            description: `Store one durable HarnMem memory (preference, lesson, decision, project fact). Exact duplicates can merge. Inferred relations return NEW with a link and suggestion. Do NOT pass bare relation/relations fields; write relationships in content as a complete sentence with an exact wikilink ([[path:line]], [[session#seq]], or [[mem_id]]). If you confirm a revision, supply the proposalId and supersedes:[targetId]. For a merge suggestion keep both or merge manually. Use ${t("search")} to look for existing ids.`,
             parameters: {
                 type: { type: "string", enum: MEMORY_TYPES, required: true, description: "user|feedback|project|reference" },
                 category: { type: "string" },
@@ -449,6 +453,9 @@ export async function registerTools(deps) {
                 const type = asString(args["type"]);
                 if (!type || !MEMORY_TYPES.includes(type) || !title || !description || !content) {
                     return `${t("write")}: type/title/description/content are required; nothing was stored`;
+                }
+                if (args.relation !== undefined || args.relations !== undefined) {
+                    return `${t("write")}: ERR_BARE_RELATION_FORBIDDEN: bare relation/relations field is forbidden; express relationships in content as a complete sentence with an exact wikilink ([[path:line]], [[session#seq]], or [[mem_id]]); nothing was stored`;
                 }
                 let refs;
                 try {
@@ -529,6 +536,7 @@ export async function registerTools(deps) {
                     ...(asString(args["entity"]) ? { entity: asString(args["entity"]) } : {}),
                     ...(asBoolean(args["debug"]) ? { debug: true } : {}),
                 };
+                const trace = !(state?.sensitive || state?.readOnly) ? deps.trace?.start(exec) : undefined;
                 try {
                     const budget = deps.searchContentBudget ?? 3000;
                     const project = engine.project?.id;
@@ -545,6 +553,7 @@ export async function registerTools(deps) {
                     const parallel = eligible() && !options.includeArchived;
                     const request = {...options, ...searchObservation(state), includeEvidenceRefs:true, _searchClock:clock,
                         ...(asOf ? {asOf:latest} : {}), ...(parallel ? {limit:20,_wireCandidates:true} : {}),
+                        ...(trace ? {_onRetrievalCandidates:trace.candidates} : {}),
                         ...(budget > 0 ? {includeContent:true} : {})};
                     let proof = null;
                     // A note-only proof cannot establish absence when a legal raw lane is in play.
@@ -561,21 +570,38 @@ export async function registerTools(deps) {
                         const allowed = await raw.validate(hits.map(hit=>hit.session));
                         hits = hits.filter(hit=>eligible()&&allowed.has(hit.session)&&!blocked(hit.session));
                     }
+                    trace?.raw(raw?.hits??[],hits);
                     const read = noteSourceReader({sessionId:state?.sessionId,projectId:project,searchScope:options.scope,latest,
                         sensitive:state?.sensitive === true}, blocked, true);
                     const noteOnly = () => fixedSearchWire(renderSearch({...result,requestedLimit},t('read'),budget,deps.searchFirstContentLimit,deps.searchFold??true));
-                    const pack = candidates => packCandidates(result,candidates,{query,latest,readTool:t('read'),requestedLimit,budget,
+                    const pack = (candidates,onPackOmit) => packCandidates(result,candidates,{query,latest,readTool:t('read'),requestedLimit,budget,onPackOmit,
                         reserve:result.results.some(hit=>hit.evidenceRefs?.length&&!hit.sensitive)?800:0});
-                    const packed = hits.length ? pack(hits) : null;
-                    const base = packed?.wire ?? (parallel ? pack([]).wire : noteOnly());
+                    const packed = hits.length ? pack(hits,trace?.packOmit) : null;
+                    const base = packed?.wire ?? (parallel ? pack([],trace?.packOmit).wire : noteOnly());
+                    trace?.pack(base);
                     const {wire,visible,originalRows,sourceNeeded} = await prepareQueryEvidence(base,{result,query:query.normalize('NFKC'),project,read,stillAllowed,exclude:packed?.rawKeys,
                         ...(parallel ? {quoteAllowance: Math.max(800, 8000 - Buffer.byteLength(base))} : {})});
+                    const emitWireTrace = finalWire => {
+                        trace?.quotes(finalWire,visible);
+                        trace?.delivery(finalWire);
+                        try {
+                            const trace = inspectWireDelivery(finalWire, {
+                                result,
+                                rawHits: hits,
+                                clock: latest,
+                                observation: request.shadowObservation,
+                            });
+                            deps.log?.info?.('search.wire_delivery', trace);
+                        } catch { /* observability must never change search output */ }
+                        return finalWire;
+                    };
                     if (packed?.rawSessions.size) {
                         const allowed = await raw.validate([...packed.rawSessions]);
                         if (!eligible() || [...packed.rawSessions].some(id=>!allowed.has(id)||blocked(id))) {
                             // Don't retry any of the two batch-2 source reads after a permission race.
+                            trace?.rawRevoked();
                             const fallback = pack([]).wire;
-                            return fixedSearchWire(fallback);
+                            return emitWireTrace(fixedSearchWire(fallback));
                         }
                     }
                     let output = wire;
@@ -583,7 +609,7 @@ export async function registerTools(deps) {
                         try { output = await proof.mainAbstain({engine,state,options:request,result,wire}); }
                         catch { /* Keep the ordinary successful result. */ }
                     }
-                    return fixedSearchWire(finishQueryEvidence(output,{query,visible,project,result,stillAllowed,originalRows,baseWire:base,rawCandidatesPresent:hits.length>0}));
+                    return emitWireTrace(fixedSearchWire(finishQueryEvidence(output,{query,visible,project,result,stillAllowed,originalRows,baseWire:base,rawCandidatesPresent:hits.length>0})));
                 }
                 catch (err) {
                     return `${t("search")} failed: ${errorMessage(err)}`;
@@ -651,6 +677,8 @@ export async function registerTools(deps) {
                     });
                     if (!result)
                         return boundedRead(`no memory ${id}`);
+                    if (result.historicalUnavailable || !result.record)
+                        return boundedRead(`no verifiable historical version of ${id} as of ${asOf}`);
                     if (result.record.sensitive === true) return JSON.stringify({id:result.record.id,sensitive:true});
                     observeRead(state,id);
                     const rendered = renderRecord(result.record, result.backlinks, result.history?.length ?? 0, Boolean(asOf), t("read"));
@@ -708,13 +736,11 @@ export async function registerTools(deps) {
                 const { engine } = await engineFor(deps, exec);
                 if (!engine)
                     return unavailable(t("status"));
-                try {
-                    const text = renderStatus(await engine.stats());
-                    return renderRawStatus(text,deps.rawLayer?.health(),rawSearchHealth());
-                }
-                catch (err) {
-                    return `${t("status")} failed: ${errorMessage(err)}`;
-                }
+                const dream = formatDream(await dreamHealth(deps.sessions.settings,deps.sessions.dreamCapability,deps.sessions.dreamSemantic));
+                let stats;
+                try { stats = renderStatus(await engine.stats()); }
+                catch (err) { stats = `${t("status")} failed: ${errorMessage(err)}`; }
+                return renderRawStatus(stats + '\n' + dream,deps.rawLayer?.health(),rawSearchHealth());
             },
         }),
     ];

@@ -1,6 +1,7 @@
 import {sourceKey,SEARCH_WIRE_BYTES} from './search-fallback.js';
 import {intentOf,slotKeys,safeOffset} from './raw-segments.js';
 import {renderRawSpan} from './raw-channel.js';
+import {resolveQueryTimeWindow,textMatchesWindowDates,noteExpiryAffinity} from './search-note-dates.js';
 
 const bytes=Buffer.byteLength;
 const keyOf=ref=>ref&&typeof ref.session==='string'&&ref.session.length&&Number.isSafeInteger(ref.seq)&&ref.seq>=0?sourceKey(ref.session,ref.seq):null;
@@ -13,7 +14,8 @@ const EXCEPTION_OBJECT=/(?:条款|规则|限制|资格|范围|政策|承诺|义�
 const EXCEPTION_CONDITION=/(?:除非.{1,80}|仅当.{1,80}|.{1,80}不适用|.{1,80}予以豁免|取消.{1,80}|\b(?:unless|except when|except if|only if|provided that)\s+\S|\b(?:does|do|will)\s+not\s+apply\b|\b(?:is|are|was|were)\s+(?:waived|exempt(?:ed)?|cancelled|canceled)\b|\b(?:waive|waives|cancel|cancels|exempt|exempts)\s+(?:the|this|that|these|those)\s+\S)/iu;
 const concreteException=text=>text.split(/[。！？!?；;\n]+|\.(?=\s|$)/u).some(s=>EXCEPTION_OBJECT.test(s)&&EXCEPTION_CONDITION.test(s));
 
-export function fuseCandidates(notes,raw,intent) {
+export function fuseCandidates(notes,raw,intent,latest,query,onOmit) {
+  const timeWindow=Number.isFinite(latest)&&typeof query==='string'?resolveQueryTimeWindow(query,latest):null;
   const events=new Map();
   // Count qualifying sentences per matched turn before filling the wire. A rare
   // exception in the tail can outrank repeated matches at the start of the turn.
@@ -31,8 +33,10 @@ export function fuseCandidates(notes,raw,intent) {
     let e=events.get(key);
     if(!e){e={key,note:null,raw:null,score:0};events.set(key,e);}
     if(!e[side])e[side]={item,rank};
+    else onOmit?.(side,item,'PACK_DUPLICATE_SOURCE');
   };
   notes.forEach((note,i)=>{
+    if(Number.isFinite(latest)&&!note.historical&&note.validTo!=null&&note.validTo<=latest){onOmit?.('note',note,'PACK_EXPIRED');return;}
     const refs=note.sensitive?[]:coordinates(note);
     // A multi-ref summary is a directory, not proof that all its turns describe one event.
     const key=refs.length===1?refs[0]:refs.length?'summary:'+JSON.stringify(refs):'note:'+note.id;
@@ -46,12 +50,29 @@ export function fuseCandidates(notes,raw,intent) {
   for(const e of events.values()){
     const nr=e.note?vote(e.note.rank):0,rr=e.raw?vote(e.raw.rank):0;
     // Two rankings, equal weight. A copied summary of the same turn cannot add a second main vote.
-    e.score=nr+rr-(nr&&rr?Math.min(nr,rr):0);
-    if(e.note)e.note.keys=slotKeys(intent,textFor(e.note.item));
+    let temporalBonus=0;
+    if(e.note){
+      const noteText=[textFor(e.note.item),e.note.item.content].filter(Boolean).join('\n');
+      e.note.keys=slotKeys(intent,textFor(e.note.item));
+      if(Number.isFinite(latest)){
+        temporalBonus=Math.max(temporalBonus,noteExpiryAffinity(e.note.item.validTo,latest));
+        if(timeWindow){
+          const validHit=e.note.item.validTo!=null&&e.note.item.validTo>=timeWindow.from&&e.note.item.validTo<=timeWindow.to;
+          if(validHit||textMatchesWindowDates(noteText,timeWindow,latest))temporalBonus=Math.max(temporalBonus,0.008);
+          else if(timeWindow.kind!=='future'&&Number.isFinite(e.note.item.updated)&&e.note.item.updated>=timeWindow.from&&e.note.item.updated<=timeWindow.to)temporalBonus=Math.max(temporalBonus,0.003);
+        }
+      }
+    }
     if(e.raw){
       const {row,part}=e.raw.item;
-      e.raw.keys=slotKeys(intent,row.text.slice(part.showStart,part.showEnd),row.ms);
+      const slice=row.text.slice(part.showStart,part.showEnd);
+      e.raw.keys=slotKeys(intent,slice,row.ms);
+      if(timeWindow){
+        if(textMatchesWindowDates(slice,timeWindow,latest))temporalBonus=Math.max(temporalBonus,0.008);
+        else if(timeWindow.kind!=='future'&&Number.isFinite(row.ms)&&row.ms>=timeWindow.from&&row.ms<=timeWindow.to)temporalBonus=Math.max(temporalBonus,0.005);
+      }
     }
+    e.score=nr+rr-(nr&&rr?Math.min(nr,rr):0)+temporalBonus;
   }
   return [...events.values()];
 }
@@ -67,8 +88,8 @@ function noteRow(hit,limit){
 const rankOf=c=>c.event[c.side].rank;
 const bias=(side,intent)=>side==='raw'?(intent.aggregate?-1:1):(intent.aggregate?1:0);
 // The only global limit is the actual serialized wire. Per-lane starting grants are soft.
-export function packCandidates(result,raw,{query,latest,readTool,requestedLimit,budget,reserve=800}) {
-  const intent=intentOf(query),events=fuseCandidates(result.results,raw,intent),grants={note:intent.aggregate?4400:2800,raw:intent.aggregate?2000:3600,coord:800};
+export function packCandidates(result,raw,{query,latest,readTool,requestedLimit,budget,reserve=800,onPackOmit}) {
+  const intent=intentOf(query),events=fuseCandidates(result.results,raw,intent,latest,query,onPackOmit),grants={note:intent.aggregate?4400:2800,raw:intent.aggregate?2000:3600,coord:800};
   const view={query:capText(query,360),total:result.total,results:[],hint:'仅显示当前获准且可核查的候选；缺项不代表从未说过。'};
   if(result.lowConfidence)view.lowConfidence=true;
   if(result.abstained)view.abstained=true;
@@ -126,6 +147,12 @@ export function packCandidates(result,raw,{query,latest,readTool,requestedLimit,
       const candidates=events.flatMap(choice).sort(compare);
       if(!candidates.some(c=>attempt(c,strict)))break;
     }
+  }
+  if(onPackOmit)for(const event of events)for(const side of ['note','raw']){
+    const item=event[side]?.item;
+    if(!item || (side==='note'?view.results.some(row=>row.id===item.id):rawKeys.has(event.key)))continue;
+    const full=side==='note'?view.results.length>=noteLimit:snippets.length>=rawLimit;
+    onPackOmit(side,item,shown.has(event.key)?'PACK_ALTERNATE_SOURCE':full?'PACK_LANE_LIMIT':'PACK_WIRE_BUDGET');
   }
   return {wire:serialize(),rawKeys,rawSessions};
 }

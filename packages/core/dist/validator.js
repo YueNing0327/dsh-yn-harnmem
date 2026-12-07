@@ -117,7 +117,9 @@ function scalar(raw) {
         if (!Number.isFinite(n)) throw Error('unrepresentable number field');
         return n;
     }
+    if (value === '{}') return {};
     if (value.startsWith('[') && value.endsWith(']')) {
+        try { return JSON.parse(value); } catch { /* legacy bare list */ }
         const inner = value.slice(1, -1).trim();
         return inner ? splitInline(inner).map(item => scalar(item)) : [];
     }
@@ -131,7 +133,9 @@ function scalar(raw) {
         try { return JSON.parse(value); } catch { throw Error('malformed quoted field'); }
     }
     if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
-    if (/^[\[]/.test(value) || /[\]}]$/.test(value)) throw Error('unbalanced collection field');
+    // The legacy writer emitted bare text such as message[0]. Only a leading
+    // collection or quote delimiter claims structured syntax in this subset.
+    if (value.startsWith('[') || value.startsWith('"') || value.startsWith("'")) throw Error('unterminated structured field');
     return value;
 }
 const JSON_LIST_KEYS = new Set(['triggers', 'aliases', 'evidenceRefs']);
@@ -141,7 +145,10 @@ const KEY_LINE = /^([A-Za-z0-9_][A-Za-z0-9_.-]*):(.*)$/;
  * Strict frontmatter reader: same accepted subset as the plugin writer, but
  * any structural ambiguity throws instead of degrading to a default.
  */
-function readHeader(header, id) {
+function headerError(id, field, line) {
+    return Object.assign(Error('invalid header id='+id+' field='+field+' line='+line),{code:'INVALID_HEADER',field,line});
+}
+export function readHeader(header, id, fieldLines) {
     const data = Object.create(null);
     const lines = header.split('\n').map(line => line.replace(/\r$/, ''));
     const put = (target, key, value) => {
@@ -153,9 +160,11 @@ function readHeader(header, id) {
         const line = lines[i];
         if (!line.trim() || line.trimStart().startsWith('#')) continue;
         const match = KEY_LINE.exec(line);
-        if (!match) throw Error('non-canonical header line: ' + id);
+        if (!match) throw headerError(id,'frontmatter',i+2);
         const key = match[1];
-        if (FORBIDDEN_KEYS.includes(key)) throw Error('forbidden header field: ' + key);
+        fieldLines?.set(key,i+2);
+        if (FORBIDDEN_KEYS.includes(key)) throw headerError(id,key,i+2);
+        try {
         const rest = (match[2] ?? '').trim();
         if (rest === '') {
             // One nested level only: a block list or a flat nested map.
@@ -168,9 +177,9 @@ function readHeader(header, id) {
                 i += 1;
                 const trimmed = next.trim();
                 if (!trimmed || trimmed.startsWith('#')) continue;
-                if (trimmed.startsWith('- ')) { sawList = true; list.push(scalar(trimmed.slice(2))); continue; }
+                if (trimmed.startsWith('- ')) { if(Object.keys(nested).length) throw Error("mixed collection"); sawList = true; list.push(scalar(trimmed.slice(2))); continue; }
                 const kv = KEY_LINE.exec(trimmed);
-                if (!kv) throw Error('bad nested entry: ' + id);
+                if (sawList || !kv) throw Error('bad nested entry: ' + id);
                 put(nested, kv[1], scalar(kv[2] ?? ''));
             }
             put(data, key, sawList ? list : nested);
@@ -180,6 +189,7 @@ function readHeader(header, id) {
             try { const parsed = JSON.parse(rest); if (Array.isArray(parsed)) { put(data, key, parsed); continue; } } catch { /* plugin writer also falls back to the subset */ }
         }
         put(data, key, scalar(rest));
+        } catch { throw headerError(id,key,i+2); }
     }
     return data;
 }
@@ -195,25 +205,29 @@ const asTextArray = value => (Array.isArray(value) ? value.map(v => asText(v, ''
 const TYPES = ['user', 'feedback', 'project', 'reference'];
 const STATUSES = ['active', 'superseded', 'archived', 'dropped'];
 
-/**
- * Parse one record from its exact storage bytes.
- * Throws on: non-UTF-8, no frontmatter, non-canonical or duplicate header lines,
- * prototype keys, id/file-name disagreement, empty body, unusable list fields.
- */
-export function parseSource(raw, id, project) {
+/** Decode and validate the storage envelope shared by normal and mechanical reads. */
+export function readRecordEnvelope(raw, id) {
     if (!(raw instanceof Uint8Array)) throw Error('record bytes required: ' + id);
     let text;
     try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw); }
-    catch { throw Error('invalid utf-8 record: ' + id); }
+    catch { throw Object.assign(Error('invalid utf-8 record: ' + id),{code:'INVALID_SOURCE'}); }
     const m = /^(---\r?\n)([\s\S]*?)(\r?\n---(?:\r?\n|$))/.exec(text);
-    if (!m) throw Error('missing frontmatter: ' + id);
-    const data = readHeader(m[2], id);
+    if (!m) throw headerError(id,'frontmatter',1);
+    const fieldLines = new Map();
+    const data = readHeader(m[2], id, fieldLines);
     const body = text.slice(m[0].length);
-    if (!body.trim()) throw Error('empty record body: ' + id);
-    if (asText(data.id, '') !== id) throw Error('record id does not match file name: ' + id);
+    if (!body.trim()) throw Object.assign(Error('empty record body: ' + id),{code:'INVALID_SOURCE'});
+    if (asText(data.id, '') !== id) throw headerError(id,'id',fieldLines.get('id') ?? 1);
     for (const key of ['tags', 'entities', 'evidenceRefs', 'triggers', 'aliases', 'links', 'supersedes', 'provenance']) {
-        if (data[key] !== undefined && data[key] !== null && !Array.isArray(data[key])) throw Error('non-list field ' + key + ': ' + id);
+        if (data[key] !== undefined && data[key] !== null && !Array.isArray(data[key])) throw headerError(id,key,fieldLines.get(key));
     }
+    return {text, data, body, header:m[2], head:m[1], tail:text.slice(m[1].length + m[2].length)};
+}
+
+/** Parse the validated source and its mechanical decision fields. */
+export function parseSource(raw, id, project) {
+    const envelope = readRecordEnvelope(raw,id);
+    const {data,body} = envelope;
     const tags = asTextArray(data.tags);
     const created = asNumber(data.created, 0);
     const type = TYPES.includes(asText(data.type, 'project')) ? asText(data.type, 'project') : 'project';
@@ -235,7 +249,7 @@ export function parseSource(raw, id, project) {
         sensitive: sensitiveAny(data) || sensitiveAny(body) || asBool(data.sensitive) === true,
     };
     const bound = project ? data.scope === 'project' && data.project === project : data.scope === 'user' && !data.project;
-    return { raw, text, data, record, header: m[2], head: m[1], tail: text.slice(m[1].length + m[2].length), body, bound };
+    return { ...envelope, raw, record, bound };
 }
 
 const report = why => ({ action: 'report', why });

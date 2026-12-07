@@ -140,7 +140,7 @@ function routeHandler(target, handle, log) {
             return fail("invalid request url", 400);
         }
         try {
-            return ok(await handle(url));
+            return ok(await handle(url, request));
         }
         catch (error) {
             if (error instanceof BadRequest)
@@ -210,7 +210,11 @@ function resolveCwd(url, sessions) {
  * Without a `connection` service this is a silent no-op.
  */
 export function registerPanelApi(options) {
-    const { ctx, sessions, log, settings } = options;
+    const { ctx, sessions, log, settings, resolveDreamOperator } = options;
+    async function dreamOperator(request, cwd) {
+        if (typeof resolveDreamOperator !== 'function') return null;
+        return resolveDreamOperator({request, cwd});
+    }
     let installed = false;
     let disposed = false;
     const unregister = [];
@@ -297,11 +301,36 @@ export function registerPanelApi(options) {
         return result;
     };
     const routes = [
+        ...(typeof resolveDreamOperator==='function'?[{
+            path: PANEL_API_PREFIX+'/dream.undo',
+            methods:['POST'],requestBody:'buffered',
+            fetch:async request=>{
+                if(request.method!=='POST')return fail('method not allowed',405);
+                const url=new URL(request.url);
+                if(request.headers.get('origin')!==url.origin || request.headers.get('x-harnmem-action')!=='dream-undo')return fail('forbidden',403);
+                try {
+                    const text=await request.text();
+                    if(text.length>2048)return fail('invalid body',400);
+                    const {batch,key}=JSON.parse(text);
+                    if(typeof batch!=='string'||!/^[0-9a-f-]{36}$/.test(batch)||(key!==undefined&&(typeof key!=='string'||!/^[a-z0-9_-]{1,48}$/.test(key))))return fail('invalid batch or item',400);
+                    const cwd=await registeredCwd(await selectedCore(),resolveCwd(url,sessions));
+                    const operator=await dreamOperator(request,cwd);
+                    if(!operator)return fail('forbidden',403);
+                    return ok(await operator.undo(batch,key));
+                } catch(error) {
+                    if(error.code==='UNDO_MODIFIED')return fail('记录已有前台改动，撤回已中止',409);
+                    if(error.code==='MAINTAINER_DENIED')return fail('forbidden',403);
+                    if(error instanceof SyntaxError || error instanceof BadRequest)return fail('invalid request',400);
+                    log.warn('panel.dreamUndoFailed',{code:'DREAM_UNDO_FAILED'});
+                    return fail('dream undo failed',500);
+                }
+            },
+        }]:[]),
         {
             path: `${PANEL_API_PREFIX}/overview.get`,
             methods: ["GET"],
             requestBody: "buffered",
-            fetch: routeHandler("overview", async (url) => {
+            fetch: routeHandler("overview", async (url, request) => {
                 const cwd = await registeredCwd(await selectedCore(),resolveCwd(url, sessions));
                 const overview = await (await inspector(url)).overview({cwd});
                 const snapshot = {statusCounts:{withheld:0,failed:0,timeout:0,recovered:0},lastRefreshAt:null,stagnation:false};
@@ -316,7 +345,14 @@ export function registerPanelApi(options) {
                     if (s.ruleCapability && !ruleTrigger.enabled) Object.assign(ruleTrigger, s.ruleCapability);
                     ruleTrigger.legacyNoticeSegments+=s.legacyNoticeSegments??0;
                 }
-                return {...overview,snapshot,ruleTrigger};
+                const {dreamHealth}=await import('./dream-health.js');
+                const dream=await dreamHealth(settings,sessions.dreamCapability,sessions.dreamSemantic);
+                const operator=await dreamOperator(request,cwd);
+                if(operator){
+                    dream.undoEntries=await operator.listUndo();
+                    if(operator.listReports)dream.reports=await operator.listReports();
+                }
+                return {...overview,snapshot,ruleTrigger,dream};
             }, log),
         },
         {

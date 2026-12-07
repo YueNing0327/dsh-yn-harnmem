@@ -112,7 +112,7 @@ export function coverageRow(layout, options = {}) {
         ts: now,
         kind: 'hot_coverage',
         eligibleCount: eligibleIds.length, presentedCount: presentedIds.length,
-        missedIds: eligibleIds.filter(id => !shown.has(id)).slice(0, 8),
+        pinnedDroppedIds: (layout?.pinnedEligibleIds ?? []).filter(id => !shown.has(id)),
         tokens: Number.isFinite(options.tokens) ? options.tokens : (Number.isFinite(layout?.tokensEstimate) ? layout.tokensEstimate : 0),
         bytes: Number.isFinite(options.bytes) ? options.bytes : (Number.isFinite(layout?.bytes) ? layout.bytes : 0),
     };

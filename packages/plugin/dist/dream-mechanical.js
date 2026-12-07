@@ -1,9 +1,15 @@
 import path from 'node:path';
-import {readdir} from 'node:fs/promises';
+import {readdir,writeFile,rename} from 'node:fs/promises';
+import {randomUUID} from 'node:crypto';
+async function writeQuarantine(file,rows){
+    const tmp=file+'.'+randomUUID()+'.tmp';
+    await writeFile(tmp,JSON.stringify(rows),{flag:'wx',mode:0o600,flush:true});
+    await rename(tmp,file);
+}
 import {bytes,directory,entry,hash,journal,validId} from './dream-mechanical-journal.js';
 const core = name => import(new URL(name,import.meta.resolve('@harnmem/core')));
-const [{exclusive},{derived},{indexLine},{recoverAuditTail}] = await Promise.all([
-    core('home-lock.js'),core('dream-mechanical-derived.js'),core('frontmatter.js'),core('generation.js')]);
+const [{exclusive},{derived},{recoverAuditTail}] = await Promise.all([
+    core('home-lock.js'),core('dream-mechanical-derived.js'),core('generation.js')]);
 // The A rules never come from a mutable file path: the pinned loader hashes the
 // validator's bytes and executes those same bytes, so an edited rule file fails
 // closed instead of silently running. See dream-mechanical-rules.js.
@@ -34,16 +40,31 @@ export function createDreamMechanicalRunner({home,journalDir,scope,project,looku
         throw Error('invalid journal key');
     }
     async function inspect(){
-        const sources=new Map();
+        const sources=new Map(), quarantine=[];
+        const cacheFile=path.join(journalDir,'quarantine.json');
+        const old=JSON.parse((await bytes(cacheFile))?.toString() ?? '[]');
+        if(!Array.isArray(old)) throw Error('invalid quarantine registry');
         for(const name of await readdir(await directory(dir))){
             if(!name.endsWith('.md')||name==='MEMORY.md')continue;
             const id=name.slice(0,-3);if(!validId(id))throw Error('unsafe record filename');
-            sources.set(id,readSource(await bytes(target('record:'+id)),id,project));
+            const raw=await bytes(target('record:'+id));
+            if(raw===null) throw Object.assign(Error('record disappeared'),{code:'EAGAIN'});
+            const revision=hash(raw), code='INVALID_RECORD', domain=scope+'/'+shard.name;
+            const prior=old.find(q=>q.domain===domain && q.id===id && q.revision===revision && q.code===code && q.validator===rules.validatorSha256);
+            if(prior){quarantine.push(prior);continue;}
+            try { sources.set(id,readSource(raw,id,project)); }
+            catch(error) {
+                const position=/ field=([A-Za-z0-9_.-]+) line=(\d+)$/.exec(error.message);
+                quarantine.push({domain,id,revision,code,validator:rules.validatorSha256,
+                    ...(position?{field:position[1],line:Number(position[2])}:{})});
+            }
         }
-        if(!sources.size)throw Error('empty mechanical fixture/shard');
-        return sources;
+        quarantine.sort((a,b)=>a.id.localeCompare(b.id));
+        if(JSON.stringify(old)!==JSON.stringify(quarantine)) await writeQuarantine(cacheFile,quarantine);
+        if(!sources.size && !quarantine.length)throw Error('empty mechanical fixture/shard');
+        return {sources,quarantine};
     }
-    async function plan(items,sources,ctx){
+    async function plan(items,sources,ctx,quarantine){
         const now=clock();if(!Number.isSafeInteger(now)||now<=0)throw Error('invalid clock');
         const staged=new Map(),results=[],edits=new Set(),keepers=new Set(),guards={};
         const read=async key=>staged.has(key)?staged.get(key).after:bytes(target(key));
@@ -52,6 +73,7 @@ export function createDreamMechanicalRunner({home,journalDir,scope,project,looku
             const {kind,targetId:id}=item,source=sources.get(id);
             const report=why=>results.push({kind,targetId:id,action:'report',why});
             if(item.scope!==scope || !source?.bound || !symptomKinds.has(kind)){report('unknown target, scope or symptom');continue;}
+            if(kind==='missing_display'){report('pinned record omitted from hot context');continue;}
             if(edits.has(id)||keepers.has(id)){report('target already used');continue;}
             const grant=kind==='validTo_expired'?null:await lookup?.({home,scope,kind,targetId:id});
             let refs,keep;
@@ -61,6 +83,7 @@ export function createDreamMechanicalRunner({home,journalDir,scope,project,looku
             }
             if(grant?.kind==='fold_exact'&&!edits.has(grant.keepId))keep=sources.get(grant.keepId);
             const diff=decide({source,kind,grant,now,verifiedRefs:refs,keep});
+            if(diff.action==='edit' && quarantine.length){report('incomplete shard');continue;}
             if(diff.action==='report'){report(diff.why);continue;}
             const class_=rules.classOf(diff.action==='hot_archive'?'hot_archive':grant.kind);
             if(diff.action==='hot_archive'){
@@ -71,14 +94,7 @@ export function createDreamMechanicalRunner({home,journalDir,scope,project,looku
             }else{
                 const after=Buffer.from(diff.after),next=readSource(after,id,project);
                 await stage('record:'+id,after);sources.set(id,next);
-                // Update only the approved record's human-readable projection; preserve every other byte.
-                if(['fold_exact','lower_pin'].includes(grant.kind)){
-                    const md=await read('markdown');
-                    if(md){const oldLine=indexLine(source.record),nextLine=indexLine(next.record);
-                        const lines=md.toString('utf8').match(/[^\n]*\n|[^\n]+$/g)??[];
-                        const text=lines.map(line=>line.replace(/\r?\n$/,'')!==oldLine?line:grant.kind==='fold_exact'?'':nextLine+(line.match(/\r?\n$/)?.[0]??'')).join('');
-                        if(text!==md.toString('utf8'))await stage('markdown',Buffer.from(text));}
-                }
+                // MEMORY.md is rebuilt separately from committed notes.
                 if(keep){keepers.add(keep.record.id);guards[keep.record.id]=hash(keep.raw);}
             }
             edits.add(id);results.push({kind,targetId:id,action:diff.action==='edit'?grant.kind:diff.action,class:class_});
@@ -94,7 +110,7 @@ export function createDreamMechanicalRunner({home,journalDir,scope,project,looku
             for(const [id,s] of sources)if(!staged.has('record:'+id))guards[id]=hash(s.raw);
         }
         const entries=[...staged].map(([key,{before,after}])=>entry(key,before,after)).filter(e=>e.beforeHash!==e.afterHash);
-        return {runId:ctx.runId,guards,entries,summary:{status:'done',runId:ctx.runId,changed:edits.size,reported:results.length-edits.size,items:results,mechanical:rulesReceipt}};
+        return {runId:ctx.runId,guards,entries,summary:{status:'done',runId:ctx.runId,changed:edits.size,reported:results.length-edits.size,items:results,quarantinedCount:quarantine.length,mechanical:rulesReceipt}};
     }
     async function execute(ctx,undo){
         if(!isRunId(ctx?.runId)||typeof ctx.assertLease!=='function')throw Error('invalid runId or missing lease');
@@ -113,15 +129,16 @@ export function createDreamMechanicalRunner({home,journalDir,scope,project,looku
             }
             await recoverAuditTail(home);
             if(undo && j && j.status!=='undone')await wal.reserve(j,'undoing');
-            const sources=await inspect();
+            const {sources,quarantine}=await inspect();
             if(j && !undo && j.key!==key)throw Error('runId reused with different items');
             if(undo && !j)throw Error('unknown runId');
             if(j?.status==='undone'){await wal.clear();if(!undo)throw Error('run already undone');return {status:'undone',runId:j.runId};}
             if(!undo && j?.status==='done'){await wal.clear();return j.summary;}
             if(j?.status==='undoing' && !undo)throw Error('undo in progress');
-            if(!j){j=await plan(items,new Map(sources),ctx);j.key=key;
+            if(!j){j=await plan(items,new Map(sources),ctx,quarantine);j.key=key;
                 if(j.entries.some(e=>e.key==='cache'))j.sourceIds=[...sources.keys()].sort();
             }
+            if(quarantine.length && (j.sourceIds || j.entries.some(e=>e.key==='cache')))throw Error('incomplete shard during mechanical recovery');
             if(!undo)await wal.reserve(j,'prepared');
             if(j.sourceIds && JSON.stringify(j.sourceIds)!==JSON.stringify([...sources.keys()].sort()))throw Error('shard membership conflict');
             for(const [id,digest] of Object.entries(j.guards))if(!sources.has(id)||hash(sources.get(id).raw)!==digest)throw Error('source revision conflict: '+id);

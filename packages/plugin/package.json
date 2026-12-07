@@ -1,6 +1,6 @@
 {
   "name": "dsh-harnmem",
-  "version": "0.4.55-r2r3.27",
+  "version": "0.4.55-r2r3.41-p3-b2",
   "private": true,
   "description": "DSH (DeepSeek Harness) plugin for HarnMem, the cross-harness agent memory: byte-stable hot-index injection, memory tools, session-end extraction, and a read-only memory browser panel. One shared store of plain, human-editable Markdown under ~/.harnmem — no server, no vector database.",
   "license": "MIT",
@@ -44,7 +44,7 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.18.2",
-    "@harnmem/core": "0.4.55-r2r3.27"
+    "@harnmem/core": "0.4.55-r2r3.41-p3-b2"
   },
   "devDependencies": {
     "@deepseek-ai/dsh-client-locale": "^0.1.5-rc.2",

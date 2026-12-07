@@ -13,6 +13,11 @@ export interface ShardRecords {
     errors: {
         file: string;
         message: string;
+        id?: string;
+        code?: string;
+        kind?: 'IDENTITY_CONFLICT';
+        paths?: string[];
+        authority?: string | null;
     }[];
 }
 export interface AuditEntry {
@@ -63,8 +68,8 @@ export declare class Store {
     writeRecord(shard: ShardRef, record: MemoryRecord): Promise<void>;
     /** Bulk write (import/migration): files first, index once, seq once. */
     writeRecordsBulk(shard: ShardRef, records: MemoryRecord[]): Promise<void>;
-    /** Update MEMORY.md one line at a time (index is derived, safe to rebuild). */
-    private upsertIndexLine;
+    /** Best-effort rebuild of the disposable MEMORY.md projection. */
+    repairIndexFile(shard: ShardRef): Promise<number | null>;
     /** Move a record file to trash (soft delete for `forget`). */
     moveToTrash(shard: ShardRef, record: MemoryRecord, now: number): Promise<string>;
     getSeq(): Promise<number>;
@@ -102,7 +107,7 @@ export declare class Store {
     appendSession(input: {
         harness: string;
         sessionId: string;
-        cwd: string;
+        cwd?: string;
         date?: string;
         messages: {
             role: string;
@@ -111,14 +116,7 @@ export declare class Store {
             ts?: number;
         }[];
     }): Promise<void>;
-    /**
-     * Read one session's persisted journal across day directories, oldest first,
-     * deduplicated and bounded to the last 200 messages.
-     *
-     * DSH resumes a session in a new process without replaying earlier events, so
-     * an adapter that only kept a process-local digest would always hit the
-     * `too_few_messages` gate at the next quit. Adapters use this to rehydrate.
-     */
+    /** Read only the authorized source; regenerate the projection when writable. */
     readSessionTranscript(harness: string, sessionId: string, source?: {sessionId: string; readRaw(): Promise<TranscriptMessage[] | null>; readDsh(): Promise<TranscriptMessage[]>}): Promise<TranscriptMessage[]>;
     listDigests(shard: ShardRef): Promise<DigestEntry[]>;
     /** Load/save per-shard search index JSON. */

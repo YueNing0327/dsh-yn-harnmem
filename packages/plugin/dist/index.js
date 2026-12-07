@@ -11,11 +11,15 @@ import { Config, resolveSettings } from "./config.js";
 import { createLogger, logFilePath } from "./log.js";
 import { registerPanelApi } from "./panel-api.js";
 import { startDreamService } from './dream-service.js';
+import { provideDreamModelHost } from './dream-model-host.js';
 import { SessionManager } from "./sessions.js";
 import { mountRawLayer } from "./raw-mount.js";
 import { errorMessage } from "./snapshot.js";
 import { installHotAudit } from "./hot-audit.js";
 import { TOOL_SUFFIXES, registerTools } from "./tools.js";
+import { createRetrievalTrace } from "./retrieval-trace.js";
+import { createWindowTraceSink } from "./trace-window.js";
+import { join } from "node:path";
 export const name = "dsh-harnmem";
 /**
  * Services this plugin reads. `llm` is deliberately NOT injected: a profile
@@ -59,6 +63,21 @@ function extractSessionId(payload) {
 export async function apply(ctx, config) {
     // An explicitly requested R3 writer must never fall through to the legacy direct writer.
     if(config?.sourceWrite===true && config.sourceBridge!==true) throw Error('sourceWrite requires sourceBridge');
+    const registry = provideDreamModelHost(ctx);
+    const traceSink = config?.retrievalTrace === true
+        ? createWindowTraceSink(join(resolveSettings(config).home,'logs','retrieval-trace.jsonl')) : undefined;
+    const trace = traceSink ? createRetrievalTrace(traceSink.push) : undefined;
+    if (trace) {
+        const observe = (event, handler) => { try { ctx.on(event,handler); } catch {} };
+        const {isAgentLoopRequest} = await import('@deepseek-ai/dsh-llm').catch(()=>({}));
+        observe('llm/stream',(request,next)=>{
+            if (isAgentLoopRequest?.(request) === true) trace.request(request);
+            return next();
+        });
+        observe('session/event',(session,event)=>trace.event(extractSessionId(session),event));
+        observe('session/disposed',session=>trace.dispose(extractSessionId(session)));
+        try { ctx.effect?.(function* flushTrace(){ yield traceSink.flush; }); } catch {}
+    }
     // The feature gate precedes every legacy constructor and every side effect.
     if (config?.sourceBridge === true) {
         const loadedCore=await import('@harnmem/core');
@@ -77,7 +96,7 @@ export async function apply(ctx, config) {
         const writer = maintenance && config.sourceWrite === true ? ctx.get?.('harnmemDreamWriter') : undefined;
         const abstainPolicy = config.sourceAbstainPolicy ?? 'fixed';
         if (!['fixed', 'tier1', 'tier1-gap'].includes(abstainPolicy)) throw Error('invalid sourceAbstainPolicy');
-        await registerSourceTools({tools:ctx.tools ?? ctx.get?.('tools'),host,toolPrefix:opts.toolPrefix,sourceSearch:config.sourceSearch === true,abstainPolicy,maintenance,writer});
+        await registerSourceTools({tools:ctx.tools ?? ctx.get?.('tools'),host,toolPrefix:opts.toolPrefix,sourceSearch:config.sourceSearch === true,abstainPolicy,maintenance,writer,trace});
         if (writer && typeof writer.stage === 'function') {
             // Subscription is owned/disposed by the Cordis effect. Its source is a trusted host event producer, not a model tool.
             const producer = ctx.get?.('harnmemDreamProducer') ?? (await import('./source-dream-producer.js')).adaptDreamCandidates(ctx.get?.('harnmemDreamCandidates'));
@@ -85,7 +104,7 @@ export async function apply(ctx, config) {
                 ctx.effect(() => producer.subscribe((exec, delivery, draft) => writer.stage(exec, delivery, draft)));
         }
         if (maintenance && writer && config.sourceWrite === true) {
-            const service = await startDreamService(ctx,{settings:opts,log:ctx.logger});
+            const service = await startDreamService(ctx,{settings:opts,log:ctx.logger},{registry});
             ctx.effect?.(function* disposeDream(){yield () => service.close();});
         }
         return;
@@ -106,7 +125,7 @@ export async function apply(ctx, config) {
     // registers no engine/scheduler state and touches no injected text, so a
     // failure here can never affect injection or extraction.
     installHotAudit(ctx, sessions, log);
-    const scheduler = await startDreamService(ctx,sessions);
+    const scheduler = await startDreamService(ctx,sessions,{registry});
     log.debug("plugin.apply", {
         home: settings.home,
         inject: settings.inject,
@@ -245,7 +264,7 @@ export async function apply(ctx, config) {
     });
     // --- tools (08 §5): failure degrades to injection-only --------------------
     try {
-        await registerTools({ ctx, sessions, log, rawLayer, evidencePolicy: settings, toolPrefix: settings.toolPrefix, searchContentBudget: settings.searchContentBudget, searchFirstContentLimit: settings.searchFirstContentLimit, searchFold: settings.searchFold, mainAbstain: settings.mainAbstain, rawFallbackMinNotes: settings.rawFallbackMinNotes, rawFallbackMinScore: settings.rawFallbackMinScore, rawFallbackMaxPercent: settings.rawFallbackMaxPercent });
+        await registerTools({ ctx, sessions, log, rawLayer, trace, evidencePolicy: settings, toolPrefix: settings.toolPrefix, searchContentBudget: settings.searchContentBudget, searchFirstContentLimit: settings.searchFirstContentLimit, searchFold: settings.searchFold, mainAbstain: settings.mainAbstain, rawFallbackMinNotes: settings.rawFallbackMinNotes, rawFallbackMinScore: settings.rawFallbackMinScore, rawFallbackMaxPercent: settings.rawFallbackMaxPercent });
     }
     catch (err) {
         log.warn("tools.setupFailed", { error: errorMessage(err) });
@@ -255,7 +274,11 @@ export async function apply(ctx, config) {
     // and before the cleanup effect so its dispose joins the same unload path.
     // `connection` may mount asynchronously; panel-api waits for it via ctx.inject
     // and stays a silent no-op in hosts that never provide it.
-    const disposePanelApi = registerPanelApi({ ctx, sessions, log, settings });
+    const disposePanelApi = registerPanelApi({ctx,sessions,log,settings,resolveDreamOperator:async input=>{
+        let operator;
+        try { operator=ctx.get?.('harnmemDreamOperator'); } catch { return null; }
+        return operator?.resolve?.(input)??null;
+    }});
     // --- unload cleanup: never leave engines open, never lose queued log lines -
     try {
         ctx.effect?.(function* cleanup() {

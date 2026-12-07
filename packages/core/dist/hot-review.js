@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { committedView } from './committed-view.js';
-import { parseFrontmatter, recordFromFrontmatter } from './frontmatter.js';
+import { parseStoredRecord } from './frontmatter.js';
 import { publish } from './generation.js';
 import { sensitiveText } from './record-policy.js';
 
@@ -13,11 +13,11 @@ export async function selectedRecord(engine,id) {
     }
     const dir = engine.config.sharedDir;
     if (!dir) return null;
-    const text = committedView(engine.store,dir).optional(join(dir,id+'.md'));
-    if (text == null) return null;
-    const parsed = parseFrontmatter(text);
-    if (parsed.errors.length || parsed.noFrontmatter) throw Error('invalid shared record: '+id);
-    return {record:{...recordFromFrontmatter(parsed.data,parsed.body,id,0),scope:'shared'},shard:{scope:'shared',name:'shared'}};
+    let raw;
+    try { raw = committedView(engine.store,dir).bytes(join(dir,id+'.md')); }
+    catch (error) { if(error.code==='ENOENT')return null; throw error; }
+    const {record} = parseStoredRecord(raw,id);
+    return {record:{...record,scope:'shared'},shard:{scope:'shared',name:'shared'}};
 }
 export function hotCandidate(record) {
     const {id,title,pinned,validTo}=record;

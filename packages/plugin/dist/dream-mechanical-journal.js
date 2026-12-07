@@ -38,9 +38,10 @@ async function readState(file) {
 export function entry(key,before,after) {
     return {key,before:pack(before),after:pack(after),beforeHash:digest(before),afterHash:digest(after)};
 }
+export const receiptPath = (journalDir, runId) => path.join(journalDir,'run-'+hash(runId)+'.json');
 export function journal(domain, target, ctx) {
     const {journalDir}=domain;
-    const file=path.join(journalDir,'run-'+hash(ctx.runId)+'.json');
+    const file=receiptPath(journalDir,ctx.runId);
     const pendingFile=path.join(journalDir,'pending.json');
     const binding=hash(JSON.stringify(domain));
     async function lease(){ctx.signal?.throwIfAborted();await ctx.assertLease();ctx.signal?.throwIfAborted();}

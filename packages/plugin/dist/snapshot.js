@@ -39,6 +39,8 @@ export class SnapshotManager {
     dirty = true;
     dirtyReason = "session_start";
     inflight = null;
+    rebuild_required = false;
+    lastWarningsSig = null;
     constructor(engine, log, now = Date.now) {
         this.engine = engine;
         this.log = log;
@@ -47,8 +49,30 @@ export class SnapshotManager {
     get current() {
         return this.snap;
     }
+    get sha() {
+        return this.snap?.sha ?? null;
+    }
+    get rebuildRequired() {
+        return this.rebuild_required;
+    }
+    /** Verify in-memory snapshot integrity against its primed digests. */
+    verifyIntegrity() {
+        if (!this.snap) return false;
+        const block = this.snap.block;
+        const textValid = typeof block?.text === "string" && sha256(block.text) === this.snap.sha;
+        const idsValid = Array.isArray(block?.ids) && sha256(JSON.stringify(block.ids)) === this.snap.idsSha;
+        if (!textValid || !idsValid) {
+            this.rebuild_required = true;
+            this.dirty = true;
+            this.dirtyReason = "corrupted";
+            this.engine()?.invalidateContext?.();
+            return true;
+        }
+        return false;
+    }
     /** In-memory text only — this is the callback used by the prompt section. */
     text() {
+        if (this.verifyIntegrity()) return "";
         const block = this.snap?.block;
         if (this.withheld.has(block)) return "";
         if (block?.earliestValidTo != null && this.clockNow() >= block.earliestValidTo) {
@@ -74,19 +98,27 @@ export class SnapshotManager {
     }
     /** Adopt a block that was already built (session start) — no extra disk read. */
     reportWarnings(block) {
-        if (block !== this.snap?.block) for (const warning of block.warnings ?? []) this.log.warn('snapshot.quota', {warning});
+        const warnings = block.warnings ?? [];
+        const sig = JSON.stringify(warnings);
+        if (sig !== this.lastWarningsSig) {
+            this.lastWarningsSig = sig;
+            for (const warning of warnings) this.log.warn('snapshot.quota', {warning});
+        }
     }
     prime(block, reason) {
         this.reportWarnings(block);
+        const ids = Array.isArray(block.ids) ? block.ids : [];
         const snapshot = {
             block,
-            sha: sha256(block.text),
+            sha: sha256(block.text ?? ""),
+            idsSha: sha256(JSON.stringify(ids)),
             dayKey: localDayKey(this.now()),
         };
         if (this.withheld.has(this.snap?.block) && !this.withheld.has(block) &&
             (block.earliestValidTo == null || this.clockNow() < block.earliestValidTo)) this.counts.recovered++;
         this.lastRefreshAt = this.now();
         this.snap = snapshot;
+        this.rebuild_required = false;
         this.dirty = false;
         this.dirtyReason = reason;
         // De-duplicated by the block hash: a rebuild that returns byte-identical
@@ -108,11 +140,12 @@ export class SnapshotManager {
         const engine = this.engine();
         if (!engine)
             return;
+        const corrupted = this.verifyIntegrity();
         const dayChanged = this.snap !== null && this.snap.dayKey !== localDayKey(this.now());
         // Always ask core for its current block: core checks the shared-layer
         // source signature, so another workspace can invalidate this RAM snapshot.
         // A clean core cache still returns the same block without rebuilding.
-        if (!this.dirty && this.snap !== null && !dayChanged)
+        if (!this.dirty && !corrupted && this.snap !== null && !dayChanged)
             reason = reason ?? "always";
         if (this.inflight) {
             await this.inflight;
@@ -120,7 +153,8 @@ export class SnapshotManager {
         }
         const block = this.snap?.block;
         const activationDue = block?.nextValidFrom != null && this.clockNow() >= block.nextValidFrom;
-        const effective = dayChanged ? "day_rollover" : this.dirty ? this.dirtyReason : activationDue ? "valid_from" : reason;
+        const effective = corrupted ? "corrupted" : dayChanged ? "day_rollover" : this.dirty ? this.dirtyReason : activationDue ? "valid_from" : reason;
+        if (corrupted || this.rebuild_required) engine.invalidateContext?.();
         const sequence = ++this.refreshSequence;
         const work = (async () => {
             const startedAt = this.now();

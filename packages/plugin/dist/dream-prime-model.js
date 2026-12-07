@@ -70,6 +70,16 @@ export function createPrimeAsker({ ctx, provider, model, timeoutMs = 90_000 }) {
   return Object.freeze({ route, ask });
 }
 
+export function resolvePrimeRoutes(settings){
+  const routes={};
+  for(const role of ['dream','review','backup']){
+    const route=settings?.dreamRoles?.[role];
+    if(![route?.provider,route?.model].every(s=>typeof s==='string' && s.trim()===s && s.length>0 && s.length<200))return null;
+    routes[role]=Object.freeze({provider:route.provider,model:route.model});
+  }
+  return Object.freeze(routes);
+}
+
 export function createDreamPrimeModel({ ctx, provider, model, timeoutMs = 90_000 }) {
   const asker = createPrimeAsker({ ctx, provider, model, timeoutMs });
   return Object.freeze({ route: asker.route,

@@ -19,7 +19,7 @@ export const PIN_VERSION = 1;
 export const PIN_NAME = 'dream-mechanical-a';
 
 /** SHA-256 of core/dist/validator.js, byte for byte. */
-export const VALIDATOR_SHA256 = '5bb9e092bb432f1f7d440bff31fccfcf805541917bf565457fedec6068f01725';
+export const VALIDATOR_SHA256 = 'd0708c210449da6e584336b97572c8f9bea20494032bcc786ac31209eadf5475';
 /** SHA-256 of the validator's canonical rule table (RULES_SHA256). */
 export const RULES_SHA256 = '1e36f24fc917252026b2f612c6dfd602912eb9e3e6d9afc0abea504363dde430';
 /** SHA-256 of CONFIG as the validator projects it (configDigest(CONFIG)). */

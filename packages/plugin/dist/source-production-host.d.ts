@@ -84,6 +84,7 @@ export interface ProductionTrust {
   /** Per-note/event authorization over the snapshot pinned for this context. */
   policy(context: ProductionContext, snapshot?: unknown, livePolicy?: (item: ProductionLiveItem) => unknown, fresh?: (snapshot: unknown) => boolean): unknown;
   pin(context: ProductionContext, inner: ProductionSnapshotSource): unknown;
+  rebuildPin?(context: ProductionContext, inner: ProductionSnapshotSource): Promise<unknown>;
   canStage(context: ProductionContext): boolean;
   maintainer(context: ProductionContext): boolean;
   authorityEpoch(context: ProductionContext): string;
@@ -127,6 +128,8 @@ export type ProductionLiveItem =
 /** The publisher-side reader the adapter serves pinned bytes from. */
 export interface ProductionSnapshotSource {
   pin(context: ProductionContext): unknown;
+  /** Rebuild from committed sources, never from the previous cached pin. */
+  rebuildPin?(context: ProductionContext): unknown | Promise<unknown>;
   /**
    * Required. Synchronous strict-true freshness: the snapshot must still be the
    * publisher's current projection, with its public control file, anchor, both
@@ -150,6 +153,7 @@ export interface ProductionSourceHost {
   context(exec: ProductionExec): ProductionContext | null;
   policy(context: ProductionContext): unknown;
   pin(context: ProductionContext): unknown;
+  rebuildPin?(context: ProductionContext): Promise<unknown>;
   history(snapshot: unknown, at: number): unknown;
   maintainer(context: ProductionContext): boolean;
   maintenanceSurface: boolean;

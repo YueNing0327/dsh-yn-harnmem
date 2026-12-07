@@ -17,7 +17,8 @@ export async function retire(engine,{action,id,targetId,reason,dryRun=true}={}) 
     const expected=[record], writes=[];
     if(action==='archive') {
         if(targetId!==undefined) throw Error('archive does not take a target');
-        writes.push({...record,status:'archived',validTo:now,updated:now});
+        const contentCommittedAt = Number.isFinite(record.contentCommittedAt) ? record.contentCommittedAt : (Number.isFinite(record.updated) ? record.updated : record.created);
+        writes.push({...record,status:'archived',validTo:now,contentCommittedAt,retiredAt:now,updated:now});
     } else {
         if(!validId(targetId)||id===targetId) throw Error('invalid target or cycle');
         const found=await lifecycleRecord(engine,targetId);
@@ -29,7 +30,8 @@ export async function retire(engine,{action,id,targetId,reason,dryRun=true}={}) 
         const seen=new Set(),pending=[...record.supersedes];
         while(pending.length){const k=pending.pop();if(k===targetId)throw Error('retirement cycle');if(seen.has(k))continue;seen.add(k);
             const ancestor=await store.readRecord(shard,k,true).catch(cause=>{throw storageReadError(k,cause);});if(ancestor)pending.push(...ancestor.supersedes);}
-        expected.push(target);writes.push(supersedeOld(record,targetId,now),{...target,updated:now,supersedes:[...new Set([...target.supersedes,id])]});
+        const targetContentAt = Number.isFinite(target.contentCommittedAt) ? target.contentCommittedAt : (Number.isFinite(target.updated) ? target.updated : target.created);
+        expected.push(target);writes.push(supersedeOld(record,targetId,now),{...target,contentCommittedAt:targetContentAt,updated:now,supersedes:[...new Set([...target.supersedes,id])]});
     }
     const changes=writes.map((r,i)=>({id:r.id,before:state(expected[i]),after:state(r)}));
     const receipt={action,id,reason:reason.trim(),dryRun,changes};

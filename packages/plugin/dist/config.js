@@ -21,6 +21,12 @@ export const DEFAULT_SETTINGS = {
     ...DEFAULT_EVIDENCE_POLICY,
     homeLayout:"per-workspace",
     ruleTrigger: false,
+    dreamReadRetryCount: 4,
+    dreamReadRetryBudgetMs: 250,
+    dreamHistoryCount: 2,
+    dreamHistoryDays: 7,
+    dreamRoles: {},
+    dreamReaderDenyList: [],
     inject: "snapshot",
     injectMaxTokens: 1200,
     hotEntries: 24,
@@ -185,6 +191,7 @@ export function resolveSettings(raw, env = process.env) {
     const home = resolveHome(firstNonEmpty(env["HARNMEM_HOME"], input["home"]));
     return {
         home, homeLayout, inject, quotas,
+        retrievalTrace: input.retrievalTrace === true,
         ruleTrigger: toBool(input.ruleTrigger,false),
         maxPinnedRule: input.maxPinnedRule ?? DEFAULT_SETTINGS.maxPinnedRule,
         maxPinnedProfile: input.maxPinnedProfile ?? DEFAULT_SETTINGS.maxPinnedProfile,
@@ -214,7 +221,18 @@ export function resolveSettings(raw, env = process.env) {
         projectScope: toBool(input["projectScope"], DEFAULT_SETTINGS.projectScope),
         llmTimeoutMs: toInt(input["llmTimeoutMs"], DEFAULT_SETTINGS.llmTimeoutMs, 1000, 120_000),
         extractLlm: toExtractLlm(input["extractLlm"]),
+        dreamReadRetryCount: toInt(input.dreamReadRetryCount,4,0,12),
+        dreamReadRetryBudgetMs: toInt(input.dreamReadRetryBudgetMs,250,0,10000),
+        dreamHistoryCount: toInt(input.dreamHistoryCount,2,0,50),
+        dreamHistoryDays: toInt(input.dreamHistoryDays,7,0,365),
         dreamLlm: toDreamRoute(input.dreamLlm),
+        dreamRoles: Object.fromEntries(['dream','review','backup'].map(role=>{
+            const explicit=input.dreamRoles?.[role];
+            const fallback=role==='review' && explicit==null && input.dreamRoles?.dream && input.dreamRoles?.backup
+                ? {provider:'kedaya', model:'gpt-6.2-sol'} : undefined;
+            return [role,resolveRole(explicit??fallback)];
+        })),
+        dreamReaderDenyList: Array.isArray(input.dreamReaderDenyList)?input.dreamReaderDenyList.filter(x=>typeof x==='string'):[],
         consolidateEveryWrites: toInt(input["consolidateEveryWrites"], DEFAULT_SETTINGS.consolidateEveryWrites, 0, 1000),
         autoArchive: toBool(input["autoArchive"], DEFAULT_SETTINGS.autoArchive),
         autoTrash: toBool(input["autoTrash"], DEFAULT_SETTINGS.autoTrash),
@@ -230,12 +248,22 @@ export function resolveSettings(raw, env = process.env) {
  * Plugin config schema exported to the host. Every key mirrors
  * `DEFAULT_SETTINGS` and is optional, so an empty profile config is valid.
  */
+function resolveRole(value) {
+    return typeof value?.provider === 'string' && typeof value?.model === 'string'
+        ? {provider:value.provider.trim(),model:value.model.trim()} : {};
+}
 function toDreamRoute(value) {
     if (value == null) return {};
     try { return toExtractLlm(value); }
     catch (e) { throw Error(e.message.replaceAll('extractLlm','dreamLlm')); }
 }
 export const Config = Schema.object({
+    dreamReadRetryCount: Schema.number().default(4),
+    dreamReadRetryBudgetMs: Schema.number().default(250),
+    dreamHistoryCount: Schema.number().default(2),
+    dreamHistoryDays: Schema.number().default(7),
+    dreamRoles: Schema.object(Object.fromEntries(['dream','review','backup'].map(role=>[role,Schema.object({provider:Schema.string(),model:Schema.string()})]))),
+    dreamReaderDenyList: Schema.array(String).default([]),
     dreamLlm: Schema.transform(Schema.any(), toDreamRoute),
     sourceBridge: Schema.boolean().default(false),
     sourceSearch: Schema.boolean().default(false),
@@ -246,6 +274,7 @@ export const Config = Schema.object({
     allowExternalEvidence: Schema.boolean().default(DEFAULT_SETTINGS.allowExternalEvidence),
     maxExternalRefs: Schema.number().default(DEFAULT_SETTINGS.maxExternalRefs),
     shadow: Schema.boolean(),
+    retrievalTrace: Schema.boolean().default(false),
     ruleTrigger: Schema.boolean().default(false).description('Requires request-only host transport'),
     homeLayout: Schema.union(['shared','per-workspace']).default(DEFAULT_SETTINGS.homeLayout),
     inject: Schema.union(['snapshot','off']).default(DEFAULT_SETTINGS.inject),

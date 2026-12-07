@@ -6,6 +6,15 @@ export async function openPublishedReader({storeRoot,anchorRoot,anchorRequireFlo
  const {readWitness}=await import('./source-read-witness.js');const s=new PublishStore({root,anchorRoot:anchor,anchorRequireFloor:deploymentFloor(anchorRequireFloor),namespace:domain}),issued=new WeakMap();let closed=false;
  return Object.freeze({async snapshot(archive,pin){if(closed)throw Error('reader closed');const sig=readWitness(root,anchor,pin),view=await s.read(pin===undefined?{}:{pin});const out=projectPublishedView(view,archive,domain);if(closed||sig!==readWitness(root,anchor,pin))throw Error('published view changed during read');issued.set(out,{pin,sig});return out},isCurrent(snapshot){try{const w=issued.get(snapshot);return !closed&&!!w&&w.sig===readWitness(root,anchor,w.pin)}catch{return false}},close(){closed=true;return s.close()}});
 }
+// The publisher remains the authority; only its in-memory projection is disposable.
+export function publishedSnapshotSource(reader, loadArchive, pinFor = () => undefined) {
+ const cached = new WeakMap();
+ return Object.freeze({
+  pin(c){const entry=cached.get(c);return entry && reader.isCurrent(entry) ? entry : null},
+  async rebuildPin(c){const archive=await loadArchive(c);if(!archive)return null;const out=await reader.snapshot(archive,pinFor(c));cached.set(c,out);return out},
+  isCurrent(s){return reader.isCurrent(s)},
+ });
+}
 // Pure read projection: an explicitly authenticated archive bundle + a verified store.read() view.
 // This grants NO ACL. SourceHost.policy is independent/live and must revoke old pins synchronously.
 // Does not merge legacy rows: deleted records could otherwise reappear from a fallback source.
