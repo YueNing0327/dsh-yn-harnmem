@@ -5,6 +5,8 @@ from pathlib import Path
 from ...base_step import BaseStep
 from ....core.registry import R
 from ....schema import DreamState, FileNode
+from .managed import recover_checkpoints
+from ....components.memory_storage import storage_for
 from .utils import state_from_context, store_state, workspace_dir
 
 
@@ -22,6 +24,10 @@ class DreamFinishStep(BaseStep):
         workspace = Path(state.workspace).resolve() if state.workspace else workspace_dir(self)
         if self.file_catalog is None:
             raise RuntimeError("dream_finish_step requires file_catalog")
+
+        storage = storage_for(self)
+        if storage is not None:
+            return await self._finish_managed(storage, state)
 
         failed_paths = set(state.failed_paths)
         processed_paths = None if state.processed_paths is None else set(state.processed_paths)
@@ -77,6 +83,24 @@ class DreamFinishStep(BaseStep):
         )
         return self.context.response
 
+    async def _finish_managed(self, storage, state):
+        self.context["_managed_dream"] = True
+        if self.persist:
+            nodes = await recover_checkpoints(storage, self.file_catalog)
+            state.checkpoint_paths = [path for path in state.changed_paths if path in nodes]
+        pending = self.context.get("_managed_proposals") or []
+        response = self.context.response
+        response.success = bool(pending) or not state.errors
+        title = None
+        if pending:
+            response.metadata.update(status="pending_approval", proposal_ids=pending, unpublished=len(pending))
+            title = f"AutoDream pending approval ({len(pending)} proposal(s))"
+        state.summary = render_summary(state, title=title)
+        response.answer = state.summary
+        response.metadata["modified"] = False
+        store_state(self, state)
+        return response
+
     @staticmethod
     def _nodes(workspace: Path, paths: list[str], observed: dict[str, float]) -> list[FileNode]:
         """Checkpoint scanned versions, leaving later edits eligible for another run."""
@@ -90,10 +114,10 @@ class DreamFinishStep(BaseStep):
         return out
 
 
-def render_summary(state: DreamState) -> str:
+def render_summary(state: DreamState, *, title: str | None = None) -> str:
     """Render a concise user-facing summary."""
     dates = ", ".join(state.dates or [state.date])
-    title = "AutoDream failed" if state.errors else "AutoDream completed"
+    title = title or ("AutoDream failed" if state.errors else "AutoDream completed")
     if state.warnings and not state.errors:
         title += " with warnings"
     lines = [

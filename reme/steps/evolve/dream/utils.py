@@ -83,6 +83,7 @@ def pack_paths(
     *,
     limit_per_file: int = 60000,
     max_total_chars: int | None = None,
+    source_reader=None,
 ) -> str:
     """Pack paths into a single string.
 
@@ -96,7 +97,12 @@ def pack_paths(
     total = 0
     for index, rel in enumerate(paths):
         target = workspace / rel
-        if not target.is_file():
+        if source_reader is not None:
+            raw = source_reader(rel)
+            text = strip_frontmatter(raw)[1]
+            suffix = "\n\n[truncated]\n" if len(text) > limit_per_file else ""
+            block = f"### {rel}\n{text[:limit_per_file]}{suffix}\n"
+        elif not target.is_file():
             block = f"### {rel}\n(file not found)\n"
         else:
             try:

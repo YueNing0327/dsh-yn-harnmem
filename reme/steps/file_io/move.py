@@ -43,6 +43,7 @@ bypass the scope.
 import shutil
 from pathlib import Path
 
+from ._managed import guard_direct_write, storage_for
 from ._path import check_path_permission, resolve_path
 from ..base_step import BaseStep
 from ...core.registry import R
@@ -85,6 +86,8 @@ class MoveStep(BaseStep):
             return {"src_path": src_path, "error": src_err}
         if dst_err:
             return {"dst_path": dst_path, "error": dst_err}
+        if src_abs is not None and dst_abs is not None:
+            guard_direct_write(self, src_abs, dst_abs)
         precheck_error = _precheck_move(src_path, dst_path, src_abs, dst_abs, overwrite)
         if precheck_error:
             return precheck_error
@@ -95,8 +98,21 @@ class MoveStep(BaseStep):
         if not check_path_permission(workspace_dir, dst_abs, allowed_paths):
             return {"src_path": src_path, "dst_path": dst_path, "error": "no permission to move this file"}
         retarget_guard = None
-        if retarget and allowed_paths is not None:
+        if retarget and (allowed_paths is not None or storage_for(self) is not None):
             retarget_guard = _retarget_write_guard(workspace_dir, allowed_paths)
+            if storage_for(self) is not None:
+                permission_guard = retarget_guard
+
+                def retarget_guard(rel):
+                    error = permission_guard(rel)
+                    if error:
+                        return error
+                    try:
+                        guard_direct_write(self, (workspace_dir / rel).resolve())
+                    except PermissionError as exc:
+                        return str(exc)
+                    return None
+
             retarget_precheck_error = await _precheck_retarget_permission(
                 self.file_store,
                 src_path=src_path,

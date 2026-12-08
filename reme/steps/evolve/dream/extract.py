@@ -1,5 +1,6 @@
 """Global dream extract step."""
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -9,6 +10,8 @@ from .._evolve import agent_reply_result_text
 from ....core.registry import R
 from ....enumeration import DreamBucketEnum
 from ....schema import DreamExtractOutput, DreamState
+from .managed import MANAGED_AGENT_OPTIONS, bucket_for, scope_for, source_text, unit_key
+from ....components.memory_storage import canonical_json, digest_bytes, storage_for
 from .utils import (
     batch_paths,
     clean_paths,
@@ -84,7 +87,19 @@ class DreamExtractStep(BaseStep):
         self.max_chars_per_batch = max_chars_per_batch
 
     async def execute(self):
+        storage = storage_for(self)
+        if storage is None:
+            return await self._extract(storage)
+        lock = self.app_context.metadata.setdefault("managed_dream_extraction_lock", asyncio.Lock())
+        async with lock:
+            return await self._extract(storage)
+
+    async def _extract(self, storage):
         assert self.context is not None
+        if storage:
+            self.context["_managed_dream"] = True
+            self.context["_managed_proposals"] = []
+            self.context["_managed_source_versions"] = {}
         day = today(self, str(self.context.get("date", "") or ""))
         raw_scan_days = self.context.get("scan_days", self.scan_days)
         scan_days = max(int(raw_scan_days or self.scan_days), 1)
@@ -102,7 +117,10 @@ class DreamExtractStep(BaseStep):
         index_errors = []
         for scan_day in dates:
             self.logger.info(f"[{self.name}] refresh index start date={scan_day} daily_dir={daily}")
-            index_payload = await refresh_day_index(self.file_store, scan_day, daily)
+            if storage:
+                index_payload = await refresh_day_index(self.file_store, scan_day, daily, managed=True)
+            else:
+                index_payload = await refresh_day_index(self.file_store, scan_day, daily)
             if "error" in index_payload:
                 index_errors.append(f"{scan_day}: {index_payload['error']}")
             self.logger.info(f"[{self.name}] refresh index done date={scan_day}")
@@ -164,6 +182,17 @@ class DreamExtractStep(BaseStep):
             if state.errors:
                 answer = f"{answer}; {'; '.join(state.errors)}"
             return self._finish(state, not state.errors, answer)
+        if storage:
+            versions = {path: storage.version(path) for path in changed}
+            if any(len(ver) != 4 or abs(ver[3] / 1e9 - existing[path]) > 1e-6 for path, ver in versions.items()):
+                raise ValueError("Dream sources changed during the scan")
+            scope = scope_for(self, workspace, "wiki")
+            plan_id = digest_bytes(canonical_json([scope.workspace_id, scope.scope, dates, versions]))
+            self.context["_managed_source_versions"] = versions
+            prior = storage.plan(plan_id)
+            if prior:
+                state = DreamState.model_validate(prior["state"])
+                return self._finish(state, True, f"Reused {len(state.units)} extracted dream unit(s)")
         if not llm_available(self):
             state.errors.append("no llm configured; dream extract requires an LLM")
             state.failed_paths = list(changed)
@@ -204,6 +233,13 @@ class DreamExtractStep(BaseStep):
                 system_prompt=system_prompt,
             )
         state.units = merge_units(state.units)
+        if storage and not state.errors:
+            keys = [
+                unit_key(scope_for(self, workspace, bucket_for(unit)), unit, {p: versions[p] for p in unit["paths"]})
+                for unit in state.units
+            ]
+            plan = storage.plan(plan_id, {"state": state.model_dump(), "versions": versions, "unit_keys": keys})
+            state = DreamState.model_validate(plan["state"])
 
         self.logger.info(
             f"[{self.name}] parse done units={len(state.units)} batches={len(batches)} "
@@ -297,6 +333,14 @@ class DreamExtractStep(BaseStep):
                 f"[{self.name}] skip batch budget exhausted files={len(batch)}",
             )
             return
+        storage = storage_for(self)
+        source_reader = None
+        if storage:
+            versions = self.context["_managed_source_versions"]
+
+            def source_reader(path):
+                return source_text(storage, path, versions)
+
         user_message = self.prompt_format(
             "extract_user_message",
             date=day,
@@ -304,13 +348,15 @@ class DreamExtractStep(BaseStep):
             hint=hint or "(none)",
             max_units=max_units,
             changed_paths_json=json.dumps(batch, ensure_ascii=False, indent=2),
-            material_blob=pack_paths(workspace, batch),
+            material_blob=(pack_paths(workspace, batch, source_reader=source_reader)
+                           if storage else pack_paths(workspace, batch)),
         )
         allowed = set(batch)
         result = await self.agent_wrapper.reply(
             user_message,
             system_prompt=system_prompt,
             job_tools=list(_TOOLS),
+            **(MANAGED_AGENT_OPTIONS if storage else {}),
         )
         self.logger.info(f"[{self.name}] agent done files={len(batch)} has_result={bool(result.get('result'))}")
         raw_result = agent_reply_result_text(result)
@@ -333,6 +379,7 @@ class DreamExtractStep(BaseStep):
             user_message + retry_feedback,
             system_prompt=system_prompt,
             job_tools=list(_TOOLS),
+            **(MANAGED_AGENT_OPTIONS if storage else {}),
         )
         raw_result = agent_reply_result_text(result)
         state.extract_summary = "\n".join(filter(None, (state.extract_summary, raw_result)))

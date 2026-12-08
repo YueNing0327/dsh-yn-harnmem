@@ -4,9 +4,13 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from uuid import uuid4
 
 from ...base_step import BaseStep
 from .._evolve import agent_reply_result_text
+from ..auto_tag import AutoTagStep, _TagTarget
+from ....components.memory_storage import storage_for
+from .managed import MANAGED_AGENT_OPTIONS, bucket_for, scope_for, source_text, unit_key
 from ....core.registry import R
 from ....enumeration import DreamBucketEnum
 from ....schema import IntegrateOutcome
@@ -94,6 +98,8 @@ class DreamIntegrateStep(BaseStep):
     async def execute(self):
         assert self.context is not None
         self.context["changes"] = []
+        if storage_for(self) is not None:
+            self.context["_managed_dream"] = True
         state = state_from_context(self)
         if not state.units:
             self.logger.info(f"[{self.name}] skip no units")
@@ -115,6 +121,12 @@ class DreamIntegrateStep(BaseStep):
         workspace = Path(state.workspace).resolve() if state.workspace else workspace_dir(self)
         digest_dir = self.config_value("digest_dir")
         self.logger.info(f"[{self.name}] start units={len(state.units)} workspace={workspace} digest_dir={digest_dir}")
+        if storage_for(self) is not None:
+            self.context["_managed_run_id"] = uuid4().hex
+            for i, unit in enumerate(state.units, start=1):
+                await self._integrate_one(state, unit, i, workspace, digest_dir)
+            pending = self.context.get("_managed_proposals") or []
+            return self._finish(state, not state.failed_units, f"{len(pending)} Dream proposal(s) pending approval")
         for bucket in DreamBucketEnum:
             (workspace / digest_dir / bucket.value).mkdir(parents=True, exist_ok=True)
         self.logger.info(f"[{self.name}] digest dirs ready buckets={len(list(DreamBucketEnum))}")
@@ -168,6 +180,9 @@ class DreamIntegrateStep(BaseStep):
 
     async def _integrate_one(self, state, unit: dict, index: int, workspace: Path, digest_dir: str) -> None:
         """Integrate one unit; if it fails, report every digest file that changed while it ran."""
+        if storage_for(self) is not None:
+            await self._integrate_attempts(state, unit, index, workspace, digest_dir)
+            return
         tree_before = _snapshot_digest_tree(workspace, digest_dir)
         failures = len(state.failed_units)
         await self._integrate_attempts(state, unit, index, workspace, digest_dir)
@@ -188,6 +203,10 @@ class DreamIntegrateStep(BaseStep):
             )
 
     async def _integrate_attempts(self, state, unit: dict, index: int, workspace: Path, digest_dir: str) -> None:
+        storage = storage_for(self)
+        if storage is not None:
+            await self._managed_attempts(storage, state, unit, index, workspace, digest_dir)
+            return
         try:
             bucket = DreamBucketEnum(str(unit.get("bucket") or "")).value
         except ValueError:
@@ -314,6 +333,84 @@ class DreamIntegrateStep(BaseStep):
             )
             return
 
+    async def _managed_attempts(self, storage, state, unit, index, workspace, digest_dir):
+        bucket = bucket_for(unit)
+        paths = [str(path) for path in unit.get("paths", [])]
+        scope = scope_for(self, workspace, bucket)
+        observed = self.context.get("_managed_source_versions") or {}
+        try:
+            versions = {path: tuple(observed[path]) for path in paths}
+        except KeyError as exc:
+            self._record_failure(state, unit, paths, ValueError(f"source is outside the sealed scan: {exc}"))
+            return
+        key = unit_key(scope, unit, versions)
+        proposal = storage.find(key)
+        if proposal is None:
+            for attempt in range(1, 3):
+                draft = storage.begin(self.context["_managed_run_id"], key, uuid4().hex, versions, scope)
+                try:
+                    proposal = await self._stage_proposal(storage, draft, state, unit, paths, workspace, digest_dir)
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    self.logger.warning(f"Dream unit {index} managed attempt {attempt} failed: {exc}")
+                    if attempt == 2:
+                        self._record_failure(state, unit, paths, exc)
+                        return
+                finally:
+                    draft.active = False
+                    draft.changes.clear()
+                    draft.snapshots.clear()
+        status = proposal["status"]
+        if status in ("pending_approval", "approved", "committing"):
+            pending = self.context.get("_managed_proposals") or []
+            if proposal["id"] not in pending:
+                self.context["_managed_proposals"] = [*pending, proposal["id"]]
+        elif status == "conflict":
+            self._record_failure(state, unit, paths, ValueError(proposal["error"]))
+        elif status in ("rejected", "reverting", "reverted", "revert_conflict"):
+            state.skipped_units.append({**unit, "reason": status})
+        elif status == "committed":
+            self._append_result(state, unit, bucket, paths, **proposal["receipt"])
+
+    async def _stage_proposal(self, storage, draft, state, unit, paths, workspace, digest_dir):
+        def source_reader(path):
+            return source_text(storage, path, draft.source_versions)
+
+        result = await self.agent_wrapper.reply(
+            self.prompt_format(
+                "integrate_user_message",
+                hint=state.hint or "(none)",
+                unit_name=unit.get("name", ""),
+                unit_bucket=draft.bucket,
+                unit_summary=unit.get("summary", ""),
+                unit_paths_json=json.dumps(paths, ensure_ascii=False, indent=2),
+                material_blob=pack_paths(workspace, paths, source_reader=source_reader),
+            ),
+            system_prompt=self.prompt_format(
+                f"integrate_system_prompt_{draft.bucket}",
+                workspace_dir=str(workspace),
+                digest_dir=digest_dir,
+                bucket=draft.bucket,
+            ),
+            job_tools=list(_TOOLS),
+            injected_job_kwargs={"_memory_write_context": draft},
+            **MANAGED_AGENT_OPTIONS,
+        )
+        outcome = IntegrateOutcome.model_validate(parse_structured_reply(agent_reply_result_text(result)))
+        change = draft.changes.get(outcome.target_path)
+        if not self._valid_target(
+            workspace, digest_dir, draft.bucket, outcome.target_path, action=outcome.action,
+            existed_before=bool(change and change.before.exists), draft=draft,
+        ):
+            raise ValueError(f"receipt does not identify one valid staged change: {outcome.target_path!r}")
+
+        tagger = AutoTagStep(app_context=self.app_context, agent_wrapper=self.agent_wrapper, file_store=self.file_store)
+        tagger.context = self.context
+        await tagger._process_target(
+            _TagTarget("modified" if change.before.exists else "added", outcome.target_path), view=(storage, draft),
+        )
+        return storage.submit(draft, receipt=outcome.model_dump(), idempotency_key=draft.unit_id)
+
     def _finish(self, state, success: bool, answer: str):
         assert self.context is not None
         state.summary = answer
@@ -335,7 +432,15 @@ class DreamIntegrateStep(BaseStep):
         *,
         action: str,
         existed_before: bool,
+        draft=None,
     ) -> bool:
+        if draft is not None:
+            change = draft.changes.get(target_path)
+            return (
+                not draft.invalid and len(draft.changes) == 1 and change is not None
+                and change.before.content != change.after.content
+                and (action == "CREATE") != existed_before
+            )
         target = str(target_path or "").strip().replace("\\", "/")
         parts = Path(target).parts
         if not parts or Path(target).is_absolute() or ".." in parts:

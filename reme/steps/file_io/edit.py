@@ -6,6 +6,7 @@ import frontmatter
 import yaml
 
 from ._base import _FileIOStep
+from ._managed import decode_snapshot, managed_target, read_snapshot, stage
 from ._file_io import read_file_safe, write_file_safe
 from ...utils.files.path_lock import get_path_lock
 from ._path import check_path_permission, NON_MD_WARNING, gate_md, resolve_path
@@ -69,6 +70,7 @@ class EditStep(_FileIOStep):
     async def execute(self):  # pylint: disable=too-many-return-statements
         assert self.context is not None
         raw = str(self.context.get("path") or "")
+        view, managed = managed_target(self, raw, self.workspace_path)
         old = self.context.get("old")
         new = self.context.get("new")
 
@@ -81,7 +83,7 @@ class EditStep(_FileIOStep):
         old_str = str(old)
         new_str = str(new)
 
-        target, err = resolve_path(self.workspace_path, raw)
+        target, err = (managed, None) if view else resolve_path(self.workspace_path, raw)
         if err:
             self._fail(err)
             return None
@@ -89,20 +91,28 @@ class EditStep(_FileIOStep):
         target, is_md = gate_md(target)
 
         if not check_path_permission(self.workspace_path, target, self.context.get("_allowed_paths")):
+            if view:
+                view[1].invalid = True
             self._fail("no permission to edit this file", path=str(target))
             return None
 
         lock = await get_path_lock(target)
         async with lock:
-            if not target.exists():
+            snapshot = read_snapshot(view, self.workspace_path, target) if view else None
+            if not (snapshot.exists if view else target.exists()):
                 self._fail(f"file {target} does not exist", path=str(target))
                 return None
-            if not target.is_file():
+            if not view and not target.is_file():
                 self._fail(f"path {target} is not a file", path=str(target))
                 return None
 
             try:
-                raw_text, encoding = await read_file_safe(target, max_bytes=MAX_FILE_READ_BYTES, require_complete=True)
+                if view:
+                    raw_text, encoding = decode_snapshot(snapshot, target)
+                else:
+                    raw_text, encoding = await read_file_safe(
+                        target, max_bytes=MAX_FILE_READ_BYTES, require_complete=True,
+                    )
             except Exception as e:  # pylint: disable=broad-except
                 self._fail(f"read failed: {e}", path=str(target))
                 return None
@@ -147,7 +157,10 @@ class EditStep(_FileIOStep):
             # Preserve the file's original encoding (returned by read_file_safe above)
             # so edits don't silently re-encode non-UTF-8 files (e.g. GBK CSV) to UTF-8.
             try:
-                await write_file_safe(target, new_text, encoding=encoding)
+                if view:
+                    stage(view, snapshot, new_text, encoding, "edit")
+                else:
+                    await write_file_safe(target, new_text, encoding=encoding)
             except Exception as e:  # pylint: disable=broad-except
                 self._fail(f"write failed: {e}", path=str(target))
                 return None

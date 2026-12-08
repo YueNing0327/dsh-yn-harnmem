@@ -29,6 +29,7 @@ in the workspace, including whole folders.
 import shutil
 from pathlib import Path
 
+from ._managed import guard_direct_write
 from ._path import check_path_permission, resolve_path
 from ..base_step import BaseStep
 from ...core.registry import R
@@ -81,6 +82,7 @@ class DeleteStep(BaseStep):
             return {"path": path, "error": err or "invalid path"}
         if not check_path_permission(workspace_dir, target, self.context.get("_allowed_paths")):
             return {"path": path, "error": "no permission to delete this path"}
+        guard_direct_write(self, target)
         if target.is_file():
             inbound = await WikilinkHandler.find_inbound(self.file_store, target=path)
             target.unlink()

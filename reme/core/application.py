@@ -6,12 +6,15 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from inspect import getattr_static
+from pathlib import Path
 from typing import Any, AsyncGenerator, TypeVar
 
 from .context import ApplicationContext
 from .._version import __version__
 from ..components.base import BaseComponent
 from ..components.job import BackgroundJob, BaseJob, CronJob, StreamJob
+from ..components.memory_storage import MemoryStorage
+from ..components.memory_storage.local import LocalMemoryStorage
 from ..components.service import BaseService
 from ..enumeration import ComponentEnum, ComponentType, component_type_name
 from ..plugin import resolve_plugin_runtime
@@ -29,13 +32,19 @@ _UNSET = object()
 class Application(BaseComponent):
     """Wires components from config and runs jobs against them."""
 
-    def __init__(self, **kwargs) -> None:
+    def __init__(self, *, memory_storage: MemoryStorage | None = None, **kwargs) -> None:
         runtime = resolve_plugin_runtime(kwargs)
         self.context = ApplicationContext(registry=runtime.registry, **runtime.config)
         self._started_components: list[BaseComponent] = []
         self._component_mutation_lock = asyncio.Lock()
 
         self._setup_workspace_directories()
+        if self.config.managed_memory_writes:
+            self.context.memory_storage = memory_storage if memory_storage is not None else LocalMemoryStorage(
+                self.config.workspace_dir,
+                digest_dir=self.config.digest_dir,
+                metadata_dir=self.config.metadata_dir,
+            )
         logger = get_logger(
             log_to_console=self.config.log_to_console,
             log_to_file=self.config.log_to_file,
@@ -59,6 +68,16 @@ class Application(BaseComponent):
 
     def _setup_workspace_directories(self) -> None:
         """Ensure the workspace root and configured subdirectories exist on disk."""
+        if self.config.managed_memory_writes:
+            workspace = Path(self.config.workspace_dir)
+            private = (workspace / self.config.metadata_dir / "managed-memory").resolve()
+            daily = (workspace / self.config.daily_dir).resolve()
+            digest = (workspace / self.config.digest_dir).resolve()
+            watched = (daily, digest, (workspace / self.config.resource_dir).resolve())
+            if any(private.is_relative_to(path) or path.is_relative_to(private) for path in watched):
+                raise ValueError("managed memory journal must be outside watched directories")
+            if daily.is_relative_to(digest) or digest.is_relative_to(daily):
+                raise ValueError("managed daily and digest directories must not overlap")
         for path in self.config.workspace_directories:
             path.mkdir(parents=True, exist_ok=True)
 
@@ -186,13 +205,29 @@ class Application(BaseComponent):
             if pool_size > 0:
                 self.context.thread_pool = ThreadPoolExecutor(max_workers=pool_size)
                 self.logger.info(f"Thread pool created with max_workers={pool_size}")
+            if self.config.managed_memory_writes:
+                if self.context.memory_storage is None:
+                    raise RuntimeError("managed memory storage is missing")
+                if isinstance(self.context.memory_storage, LocalMemoryStorage):
+                    self.context.memory_storage.acquire_service()
+                recovery = await asyncio.to_thread(self.context.memory_storage.recover)
+                if recovery.get("conflicts"):
+                    self.logger.warning(f"Managed memory recovery conflicts: {recovery['conflicts']}")
             components = self._topological_order()
             jobs = list(self.context.jobs.values())
             base_jobs = [j for j in jobs if not isinstance(j, (StreamJob, BackgroundJob))]
             stream_jobs = [j for j in jobs if isinstance(j, StreamJob)]
             background_jobs = [j for j in jobs if isinstance(j, BackgroundJob) and not isinstance(j, CronJob)]
             cron_jobs = [j for j in jobs if isinstance(j, CronJob)]
-            for c in components + base_jobs + stream_jobs + background_jobs + cron_jobs:
+            for c in components:
+                await self._start_one(c)
+            if self.config.managed_memory_writes:
+                from ..steps.evolve.dream.managed import recover_checkpoints
+
+                catalog = self.context.components.get(ComponentEnum.FILE_CATALOG, {}).get("dream")
+                if catalog is not None:
+                    await recover_checkpoints(self.context.memory_storage, catalog)
+            for c in base_jobs + stream_jobs + background_jobs + cron_jobs:
                 await self._start_one(c)
 
     async def _start_one(self, c: BaseComponent) -> None:
@@ -211,7 +246,11 @@ class Application(BaseComponent):
 
     async def _close(self) -> None:
         """Close in reverse start order so every peer outlives its dependents."""
-        await finish_cleanup(self._close_started_components())
+        try:
+            await finish_cleanup(self._close_started_components())
+        finally:
+            if isinstance(self.context.memory_storage, LocalMemoryStorage):
+                self.context.memory_storage.release_service()
 
     async def _close_started_components(self) -> None:
         async with self._component_mutation_lock:

@@ -15,6 +15,8 @@ file's frontmatter (existing keys overwritten, missing keys inserted).
 import frontmatter
 
 from ._base import frontmatter_target
+from ._managed import decode_snapshot, managed_target, read_snapshot, stage
+from ._path import check_path_permission
 from ..base_step import BaseStep
 from ...core.registry import R
 
@@ -53,17 +55,22 @@ class FrontmatterUpdateStep(BaseStep):
                     key_error = f"frontmatter key(s) not allowed: {names}"
 
         allowed_paths = self.context.get("_allowed_paths")
-        async with frontmatter_target(self.file_store.workspace_path, path, allowed_paths) as (target, payload):
-            if target is not None:
-                if not metadata:
-                    payload["error"] = "no fields to update"
-                elif key_error:
-                    payload["error"] = key_error
-                else:
-                    post = frontmatter.loads(target.read_text(encoding="utf-8"))
-                    post.metadata.update(metadata)
-                    target.write_text(frontmatter.dumps(post), encoding="utf-8")
-                    payload["updated"] = metadata
+        workspace = self.file_store.workspace_path
+        view, managed = managed_target(self, path, workspace)
+        if view:
+            payload = self._stage_frontmatter(view, workspace, managed, path, metadata, key_error, allowed_paths)
+        else:
+            async with frontmatter_target(self.file_store.workspace_path, path, allowed_paths) as (target, payload):
+                if target is not None:
+                    if not metadata:
+                        payload["error"] = "no fields to update"
+                    elif key_error:
+                        payload["error"] = key_error
+                    else:
+                        post = frontmatter.loads(target.read_text(encoding="utf-8"))
+                        post.metadata.update(metadata)
+                        target.write_text(frontmatter.dumps(post), encoding="utf-8")
+                        payload["updated"] = metadata
 
         if "error" in payload:
             self.context.response.success = False
@@ -74,3 +81,17 @@ class FrontmatterUpdateStep(BaseStep):
             self.context.response.answer = f"Updated {len(metadata)} key(s) on {path}"
             self.logger.info(f"[{self.name}] path={path} keys={list(metadata.keys())}")
         self.context.response.metadata.update(payload)
+
+    @staticmethod
+    def _stage_frontmatter(view, workspace, target, path, metadata, key_error, allowed_paths):
+        if key_error or not check_path_permission(workspace, target, allowed_paths):
+            view[1].invalid = True
+            return {"path": path, "error": key_error or "no permission to update this file"}
+        if not metadata:
+            return {"path": path, "error": "no fields to update"}
+        snapshot = read_snapshot(view, workspace, target)
+        text, encoding = decode_snapshot(snapshot, target)
+        post = frontmatter.loads(text)
+        post.metadata.update(metadata)
+        stage(view, snapshot, frontmatter.dumps(post), encoding, "frontmatter_update")
+        return {"path": path, "updated": metadata}

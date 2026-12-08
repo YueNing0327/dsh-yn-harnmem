@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from ._managed import decode_snapshot, guard_read, read_snapshot, tool_view
 from ._base import _FileIOStep
 from ._file_io import read_file_lines_safe, read_file_safe, truncate_session_output, truncate_text_output
 from ._path import check_path_permission, NON_MD_WARNING, gate_md, resolve_path
@@ -144,11 +145,17 @@ class ReadStep(_FileIOStep):
             return None
         if not self._validate_line_args(start_line, end_line):
             return None
-        if not self._check_file(target):
+        guard_read(self, target)
+        view = tool_view(self)
+        snapshot = read_snapshot(view, self.workspace_path, target) if view else None
+        if view and not snapshot.exists:
+            self._fail(f"file {target} does not exist", path=str(target))
+            return None
+        if not view and not self._check_file(target):
             return None
 
-        if target.stat().st_size <= MAX_FILE_READ_BYTES:
-            content = await self._load_content(target)
+        if view or target.stat().st_size <= MAX_FILE_READ_BYTES:
+            content = decode_snapshot(snapshot, target, complete=False)[0] if view else await self._load_content(target)
             if content is None:
                 return None
 

@@ -18,6 +18,7 @@ from agentscope.message import DataBlock, Msg, TextBlock, UserMsg
 from ._evolve import agent_reply_result_text, format_history, now
 from ..base_step import BaseStep
 from ..file_io import extract_daily_date, parse_daily_date, refresh_day_index, write_file_safe
+from ..file_io._managed import guard_direct_write
 from ...utils.files.path_lock import get_path_lock
 from ..file_io import validate_filename_component, validate_session_id
 from ..file_io import IMAGE_MIME_BY_EXT, check_path_permission, resolve_path
@@ -290,6 +291,7 @@ class AutoMemoryStep(BaseStep):
             # concurrent write cannot lose its source links to a stale list.
             async with await get_path_lock(target):
                 target = _checked_write_path(workspace, path, allowed_paths)
+                guard_direct_write(self, target)
                 if not target.is_file():
                     raise ValueError(f"Memory note not found: {path}")
                 post = frontmatter.loads(target.read_text(encoding="utf-8"))

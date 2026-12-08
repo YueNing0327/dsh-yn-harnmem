@@ -14,6 +14,7 @@ from ..schema import ApplicationConfig, JobExecution, JobExecutionStatus, Respon
 if TYPE_CHECKING:
     from ..components.base import BaseComponent
     from ..components.job import BaseJob
+    from ..components.memory_storage import MemoryStorage
     from ..components.service import BaseService
 
 
@@ -36,6 +37,7 @@ class ApplicationContext:
         self.service: "BaseService | None" = None
         self.components: dict[str, dict[str, "BaseComponent"]] = {}
         self.jobs: dict[str, "BaseJob"] = {}
+        self.memory_storage: "MemoryStorage | None" = None
         self.thread_pool: ThreadPoolExecutor | None = None
         self.job_history: dict[str, list[JobExecution]] = {}
         self._job_counts: dict[str, int] = {}

@@ -15,6 +15,7 @@ from pathlib import Path
 import frontmatter
 import yaml
 
+from ._managed import decode_snapshot, guard_read, read_snapshot, tool_view
 from ._path import check_path_permission, display_path, gate_md, resolve_path
 from ..base_step import BaseStep
 from ...core.registry import R
@@ -64,7 +65,10 @@ class FrontmatterReadStep(BaseStep):
             )
             self.logger.info(f"[{self.name}] path={path} error=no_permission")
             return
-        if not target.is_file():
+        guard_read(self, target)
+        view = tool_view(self)
+        snapshot = read_snapshot(view, workspace_dir, target) if view else None
+        if not (snapshot.exists if view else target.is_file()):
             self.context.response.success = False
             self.context.response.answer = f"Error: {probed} not found"
             self.context.response.metadata.update({"path": path, "exists": False, **resolved})
@@ -78,7 +82,8 @@ class FrontmatterReadStep(BaseStep):
             return
 
         try:
-            meta = dict(frontmatter.loads(target.read_text(encoding="utf-8")).metadata)
+            text = decode_snapshot(snapshot, target)[0] if view else target.read_text(encoding="utf-8")
+            meta = dict(frontmatter.loads(text).metadata)
         except yaml.YAMLError as exc:
             self.context.response.success = False
             self.context.response.answer = f"Error: failed to parse frontmatter in {probed}: {exc}"

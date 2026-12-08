@@ -1,8 +1,8 @@
 """Application configuration models."""
 
 import os
-from pathlib import Path
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -56,6 +56,9 @@ class ApplicationConfig(BaseModel):
         description="Workspace root directory for runtime files",
         validate_default=True,
     )
+    managed_memory_writes: bool = False
+    memory_workspace_id: str = ""
+    memory_scope: Literal["shared", "project", "workspace_user"] = "workspace_user"
     metadata_dir: str = Field(default="metadata", description="Subdirectory for ReMe persistent state")
     session_dir: str = Field(default="session", description="Subdirectory for persisted agent sessions")
     # dialog_dir was removed; standard transcripts are always derived as ``{session_dir}/dialog``.

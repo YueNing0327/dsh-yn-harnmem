@@ -4,6 +4,7 @@ from datetime import datetime
 
 from ._base import _FileIOStep
 from ._file_io import read_file_safe
+from ._managed import guard_read
 from ._path import check_path_permission, resolve_path
 from ...core.registry import R
 from ...utils.files.file_version import check_file_version
@@ -26,6 +27,7 @@ class LoadStep(_FileIOStep):
         if not check_path_permission(self.workspace_path, target, self.context.get("_allowed_paths")):
             self._fail("no permission to read this file", path=raw_path)
             return self.context.response
+        guard_read(self, target)
         if not target.is_file():
             self._fail("file does not exist", path=raw_path)
             return self.context.response

@@ -3,6 +3,7 @@
 import frontmatter
 
 from ._base import _FileIOStep
+from ._managed import decode_snapshot, managed_target, read_snapshot, stage
 from ._file_io import detect_file_encoding, write_file_safe
 from ...utils.files.path_lock import get_path_lock
 from ._path import check_path_permission, NON_MD_WARNING, gate_md, resolve_path
@@ -34,7 +35,8 @@ class WriteStep(_FileIOStep):
         content = "" if content is None else str(content)
         metadata_raw = self.context.get("metadata")
 
-        target, err = resolve_path(self.workspace_path, raw)
+        view, managed = managed_target(self, raw, self.workspace_path)
+        target, err = (managed, None) if view else resolve_path(self.workspace_path, raw)
         if err:
             self._fail(err)
             return None
@@ -42,6 +44,8 @@ class WriteStep(_FileIOStep):
         target, is_md = gate_md(target)
 
         if not check_path_permission(self.workspace_path, target, self.context.get("_allowed_paths")):
+            if view:
+                view[1].invalid = True
             self._fail("no permission to write this file", path=str(target))
             return None
 
@@ -79,12 +83,17 @@ class WriteStep(_FileIOStep):
 
         lock = await get_path_lock(target)
         async with lock:
-            existed = target.exists()
+            snapshot = read_snapshot(view, self.workspace_path, target) if view else None
+            existed = snapshot.exists if view else target.exists()
             # Preserve the existing file's encoding when overwriting (e.g. GBK
             # CSV stays GBK). New files are written as UTF-8.
-            encoding = await detect_file_encoding(target) if existed else "utf-8"
             try:
-                await write_file_safe(target, body, encoding=encoding)
+                if view:
+                    encoding = decode_snapshot(snapshot, target)[1] if existed else "utf-8"
+                    stage(view, snapshot, body, encoding, "write")
+                else:
+                    encoding = await detect_file_encoding(target) if existed else "utf-8"
+                    await write_file_safe(target, body, encoding=encoding)
             except Exception as e:  # pylint: disable=broad-except
                 self._fail(f"write failed: {e}", path=str(target))
                 return None
@@ -98,6 +107,8 @@ class WriteStep(_FileIOStep):
             answer = f"Wrote {target} ({nbytes} bytes) [system notice: target already existed and was overwritten]"
         else:
             answer = f"Wrote {target} ({nbytes} bytes)"
+        if view:
+            answer = f"Staged {snapshot.path} ({nbytes} bytes)"
         if not is_md:
             answer = f"{answer} [system notice: {NON_MD_WARNING}]"
         self.context.response.answer = answer

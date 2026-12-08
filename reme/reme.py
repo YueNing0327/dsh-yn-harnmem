@@ -307,6 +307,11 @@ def _start_application(arguments: dict, environment: dict, inherited: dict[str, 
 
 def main() -> None:
     """Parse CLI arguments and launch the appropriate mode."""
+    if sys.argv[1:2] == ["managed-memory"]:
+        from .components.memory_storage.cli import manage_memory
+
+        manage_memory(sys.argv[2:])
+        return
     action, arguments = _parse_cli_invocation(sys.argv[1:])
 
     if action == "plugins":

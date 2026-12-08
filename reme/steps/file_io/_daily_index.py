@@ -7,6 +7,9 @@ from pathlib import Path
 import frontmatter
 import yaml
 
+from ._file_io import write_file_safe
+from ._managed import guard_direct_write, storage_for
+from ...utils.files.path_lock import get_path_lock
 from ._path import check_path_permission, resolve_path, validate_filename_component
 from ...utils.logger_utils import get_logger
 
@@ -123,7 +126,7 @@ def scan_notes(workspace_dir: Path, date: str, daily_dir: str, *, allowed_paths=
     return out
 
 
-async def refresh_day_index(file_store, date: str, daily_dir: str) -> dict:
+async def refresh_day_index(file_store, date: str, daily_dir: str, *, managed=False) -> dict:
     """Rebuild ``<daily_dir>/<date>.md`` from the current state of its notes.
 
     Returns a payload with ``date``, ``path``, ``notes``, ``created``, and
@@ -142,6 +145,11 @@ async def refresh_day_index(file_store, date: str, daily_dir: str) -> dict:
             "changed": False,
             "error": err or "invalid path",
         }
+    managed = managed or storage_for(file_store) is not None
+    if managed:
+        if index_abs != workspace_dir / index_rel:
+            raise PermissionError("managed day index cannot use a path alias")
+        guard_direct_write(file_store, index_abs)
     notes = scan_notes(workspace_dir, date, daily_dir)
 
     notes_payload = [{**n["metadata"], "path": n["path"]} for n in notes]
@@ -160,6 +168,7 @@ async def refresh_day_index(file_store, date: str, daily_dir: str) -> dict:
     n = len(notes)
     fm = {"name": date, "description": "No notes today." if n == 0 else f"{n} note(s) today."}
 
+    expected = index_abs.lstat() if managed and index_abs.exists() else None
     existing_text = ""
     if index_abs.is_file():
         try:
@@ -192,7 +201,13 @@ async def refresh_day_index(file_store, date: str, daily_dir: str) -> dict:
     rendered = frontmatter.dumps(out)
     changed = not index_abs.is_file() or existing_text != rendered
     if changed:
-        index_abs.write_text(rendered, encoding="utf-8")
+        if managed:
+            async with await get_path_lock(index_abs):
+                if expected is None and index_abs.exists():
+                    raise ValueError("day index appeared during refresh")
+                await write_file_safe(index_abs, rendered, encoding="utf-8", expected_version=expected)
+        else:
+            index_abs.write_text(rendered, encoding="utf-8")
 
     return {
         "date": date,

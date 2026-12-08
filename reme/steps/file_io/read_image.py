@@ -6,6 +6,7 @@ import aiofiles
 import aiofiles.os
 
 from ._base import _FileIOStep
+from ._managed import guard_read
 from ._path import NON_IMAGE_WARNING, gate_image, resolve_path
 from ...core.registry import R
 from ...constants import DEFAULT_MAX_IMAGE_BYTES
@@ -57,6 +58,7 @@ class ReadImageStep(_FileIOStep):
         if not target.exists():
             self._fail(f"file {target} does not exist", path=str(target))
             return None
+        guard_read(self, target)
         if not target.is_file():
             self._fail(f"path {target} is not a file", path=str(target))
             return None

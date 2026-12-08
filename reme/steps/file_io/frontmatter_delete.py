@@ -17,6 +17,7 @@ Markdown files mutable.
 import frontmatter
 
 from ._base import frontmatter_target
+from ._managed import guard_direct_write
 from ..base_step import BaseStep
 from ...core.registry import R
 
@@ -37,6 +38,7 @@ class FrontmatterDeleteStep(BaseStep):
         allowed_paths = self.context.get("_allowed_paths")
         async with frontmatter_target(self.file_store.workspace_path, path, allowed_paths) as (target, payload):
             if target is not None:
+                guard_direct_write(self, target)
                 if not keys:
                     payload["error"] = "keys is empty"
                 else:

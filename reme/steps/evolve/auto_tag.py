@@ -8,8 +8,10 @@ import frontmatter
 from ._evolve import agent_reply_result_text
 from ..base_step import BaseStep
 from ..file_io import display_path, resolve_path
+from ..file_io._managed import decode_snapshot
 from ...utils.files.paths import normalize_posix_path
 from ...core.registry import R
+from ...components.memory_storage import storage_for
 from ...constants import DEFAULT_MAX_MEMORY_TAG_LENGTH, DEFAULT_MAX_MEMORY_TAGS
 
 _SUPPORTED_CHANGES = {"added", "modified"}
@@ -101,7 +103,7 @@ class AutoTagStep(BaseStep):
             targets[path] = _TagTarget(change=normalized_change, path=path)
         return list(targets.values()), ignored
 
-    async def _process_target(self, target: _TagTarget) -> str:
+    async def _process_target(self, target: _TagTarget, *, view=None) -> str:
         file_store = self.file_store
         tag_index = file_store.require_tag_index()
         tag_key = tag_index.tag_key
@@ -110,6 +112,10 @@ class AutoTagStep(BaseStep):
             "_allowed_paths": [target.path],
             "_allowed_frontmatter_keys": [tag_key],
         }
+        options = {}
+        if view:
+            tool_context["_memory_write_context"] = view[1]
+            options.update(sandbox="read-only", builtin_tools=[], mcp_servers={}, skills=[])
         result = await self.agent_wrapper.reply(
             self.prompt_format("user_message", path=target.path, change=target.change, tag_key=tag_key),
             system_prompt=self.prompt_format(
@@ -119,11 +125,17 @@ class AutoTagStep(BaseStep):
             ),
             job_tools=self.tools,
             injected_job_kwargs=tool_context,
+            **options,
         )
         text = agent_reply_result_text(result)
 
         path = self.workspace_path / target.path
-        metadata = dict(frontmatter.loads(path.read_text(encoding="utf-8")).metadata or {})
+        if view:
+            snapshot = view[0].read_view(view[1], target.path)
+            text_view, _ = decode_snapshot(snapshot, path)
+        else:
+            text_view = path.read_text(encoding="utf-8")
+        metadata = dict(frontmatter.loads(text_view).metadata or {})
         if tag_key not in metadata:
             raise RuntimeError(f"Auto-tag agent did not write the required {tag_key!r} field")
         normalized = normalize_memory_tags(
@@ -144,6 +156,8 @@ class AutoTagStep(BaseStep):
 
     async def execute(self):
         assert self.context is not None
+        if self.context.get("_managed_dream") is True and storage_for(self) is not None:
+            return self.context.response
         initial_success = self.context.response.success
         initial_answer = self.context.response.answer
         try:
