@@ -4,7 +4,7 @@
 |---|---|
 | Kind | 提交冻结版本 |
 | System name | HarnMem Online Notes |
-| Repository (proposed) | https://github.com/YueNing0327/dsh-yn-harnmem — package in `public-entry/` |
+| Repository (proposed) | https://github.com/YueNing0327/dsh-yn-reme — package in `public-entry/` |
 | License | MIT |
 | Frozen configuration | Both main histories use `harnmem-notes-online`, a 2500-token budget and note date annotations when the question contains a time expression. Natural uses `harnmem-notes-online-natural` with note date annotations and a 1500-token budget. It expands to 2500 when the top lexical score reaches 16 and its title matches at least three distinct question bigrams. |
 | Frozen commit or tag | Tag `ornn22-freeze-2026-12-03` (annotated tag on the frozen state of `public-entry/`); the commit it points at is authoritative. |

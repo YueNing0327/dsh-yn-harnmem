@@ -1,4 +1,4 @@
-# dsh-yn-harnmem
+# dsh-yn-reme
 
 这个 DeepSeek Harness（DSH）桌面插件基于[上游 HarnMem](https://github.com/ys118/harnmem)，把跨会话要用的事写成笔记，给笔记里的说法留下回查对话的证据坐标。实测范围仅限 Windows 桌面 DSH，Linux 和 macOS 分支仍待实机验证。
 
