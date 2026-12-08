@@ -39,7 +39,7 @@ class Application(BaseComponent):
         self._component_mutation_lock = asyncio.Lock()
 
         self._setup_workspace_directories()
-        if self.config.managed_memory_writes:
+        if self._managed_memory_writes:
             self.context.memory_storage = memory_storage if memory_storage is not None else LocalMemoryStorage(
                 self.config.workspace_dir,
                 digest_dir=self.config.digest_dir,
@@ -64,11 +64,16 @@ class Application(BaseComponent):
         """Typed view onto the application config held by the context."""
         return self.context.app_config
 
+    @property
+    def _managed_memory_writes(self) -> bool:
+        """Whether opt-in managed memory writes are explicitly enabled."""
+        return getattr(self.config, "managed_memory_writes", False) is True
+
     # ----- Wiring (called once during __init__) --------------------------
 
     def _setup_workspace_directories(self) -> None:
         """Ensure the workspace root and configured subdirectories exist on disk."""
-        if self.config.managed_memory_writes:
+        if self._managed_memory_writes:
             workspace = Path(self.config.workspace_dir)
             private = (workspace / self.config.metadata_dir / "managed-memory").resolve()
             daily = (workspace / self.config.daily_dir).resolve()
@@ -205,12 +210,14 @@ class Application(BaseComponent):
             if pool_size > 0:
                 self.context.thread_pool = ThreadPoolExecutor(max_workers=pool_size)
                 self.logger.info(f"Thread pool created with max_workers={pool_size}")
-            if self.config.managed_memory_writes:
-                if self.context.memory_storage is None:
+            managed_writes = self._managed_memory_writes
+            if managed_writes:
+                storage = getattr(self.context, "memory_storage", None)
+                if storage is None:
                     raise RuntimeError("managed memory storage is missing")
-                if isinstance(self.context.memory_storage, LocalMemoryStorage):
-                    self.context.memory_storage.acquire_service()
-                recovery = await asyncio.to_thread(self.context.memory_storage.recover)
+                if isinstance(storage, LocalMemoryStorage):
+                    storage.acquire_service()
+                recovery = await asyncio.to_thread(storage.recover)
                 if recovery.get("conflicts"):
                     self.logger.warning(f"Managed memory recovery conflicts: {recovery['conflicts']}")
             components = self._topological_order()
@@ -221,7 +228,7 @@ class Application(BaseComponent):
             cron_jobs = [j for j in jobs if isinstance(j, CronJob)]
             for c in components:
                 await self._start_one(c)
-            if self.config.managed_memory_writes:
+            if managed_writes:
                 from ..steps.evolve.dream.managed import recover_checkpoints
 
                 catalog = self.context.components.get(ComponentEnum.FILE_CATALOG, {}).get("dream")
@@ -249,8 +256,9 @@ class Application(BaseComponent):
         try:
             await finish_cleanup(self._close_started_components())
         finally:
-            if isinstance(self.context.memory_storage, LocalMemoryStorage):
-                self.context.memory_storage.release_service()
+            storage = getattr(self.context, "memory_storage", None)
+            if isinstance(storage, LocalMemoryStorage):
+                storage.release_service()
 
     async def _close_started_components(self) -> None:
         async with self._component_mutation_lock:

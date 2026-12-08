@@ -80,9 +80,10 @@ class MemoryStorage(Protocol):
 def storage_for(step) -> MemoryStorage | None:
     """Resolve the application-owned storage, failing closed when configured."""
     app = getattr(step, "app_context", None)
-    if app is None or not getattr(app.app_config, "managed_memory_writes", False):
+    config = getattr(app, "app_config", None)
+    if getattr(config, "managed_memory_writes", False) is not True:
         return None
-    storage = app.memory_storage
+    storage = getattr(app, "memory_storage", None)
     if storage is None:
         raise RuntimeError("managed memory writes require an application storage")
     return storage
