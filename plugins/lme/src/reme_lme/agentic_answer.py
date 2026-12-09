@@ -21,8 +21,12 @@ def _answer(outcome: AgentReply, stream_error: str | None) -> tuple[bool, str]:
     diagnostic = outcome["error"] or stream_error
     if native.get("error"):
         return False, diagnostic or native["error"].get("message") or "AgentScope reply failed"
-    if reason is not None and reason != "stop":
-        return False, diagnostic or f"Provider finish_reason={reason}"
+    if (
+        outcome["status"] == "completed"
+        and raw.get("provider_finish_supported", "provider_finish_reason" in raw)
+        and reason != "stop"
+    ):
+        return False, diagnostic or f"Provider finish_reason={reason or 'unknown'}"
     if not text or text in (_BUDGET_PLACEHOLDER, _BUDGET_ERROR):
         return False, diagnostic or "No final answer"
     if (
@@ -141,6 +145,10 @@ class LmeAgenticAnswerStep(BaseStep):
         self.logger.debug(f"[{self.name}] response: {text!r}")
 
         self.context.response.success, self.context.response.answer = _answer(result, stream_error)
+        if not self.context.response.success and "provider_finish_reason" in result["raw"]:
+            self.failure_reason = result["error"] or stream_error or self.context.response.answer
+            if result["status"] == "completed":
+                self.context.response.metadata.update(status="failed", error=self.failure_reason)
         self.context.response.metadata.update(
             {
                 "query": query,

@@ -168,6 +168,7 @@ class RuntimeContext:
         self.data: dict = kwargs
         self.job_execution: JobExecution | None = _current_job_execution.get()
         self.step_error: Exception | None = None
+        self.response_error: str | None = None
         # Providers can emit terminal errors without raising or changing the Response.
         self.stream_error: str | None = None
 

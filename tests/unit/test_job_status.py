@@ -6,6 +6,7 @@ import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -15,11 +16,14 @@ from pydantic import ValidationError
 from reme import Application
 from reme.core.context import ApplicationContext, RuntimeContext
 from reme.components.agent_wrapper import BaseAgentWrapper
+from reme.components.file_store import BaseFileStore
 from reme.components.job import BackgroundJob, BaseJob, CronJob, StreamJob
 from reme.components.service import HttpService
 from reme.enumeration import ChunkEnum
 from reme.schema import ApplicationConfig, JobConfig, Response, StreamChunk
 from reme.steps.base_step import BaseStep
+from reme.steps.file_io.daily_list import DailyListStep
+from reme.steps.index import SearchStep
 from reme.utils.evaluation_interface import check_job_count
 
 
@@ -161,6 +165,70 @@ async def test_recovered_step_errors_do_not_hide_the_actual_terminal_failure(con
     }
     assert response.success is (outcome == "recovered")
     assert record["failed_step"] == expected[outcome]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("prior_error", "query", "expected"), [
+    (True, "meeting", None),
+    (False, "", "Error: query cannot be empty"),
+    (True, "", "Error: query cannot be empty"),
+])
+async def test_search_records_only_its_current_error(context, prior_error, query, expected):
+    async def previous(step):
+        if prior_error:
+            step.context.response.metadata["error"] = "earlier step"
+
+    store = Mock(spec=BaseFileStore)
+    store.keyword_search = AsyncMock(return_value=[])
+    job = _job(context, name="search", track_execution=True)
+    job.step_specs = [
+        (_CallbackStep, {"app_context": context, "callback": previous}),
+        (SearchStep, {"app_context": context, "backend": "search_step", "file_store": store,
+                      "vector_weight": 0.0, "expand_links": False}),
+    ]
+    response = await job(query=query)
+    record, = context.get_job_status()["search"]
+    assert response.success is (expected is None)
+    assert response.answer == (expected or "")
+    assert record["status"] == ("failed" if expected else "succeeded")
+    assert record["error"] == expected
+    assert record["failed_step"] == (["search_step"] if expected else None)
+    if prior_error:
+        assert response.metadata["error"] == "earlier step"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current_fails", [False, True], ids=["error-then-success", "success-then-error"])
+async def test_tracked_job_uses_the_current_step_outcome(context, current_fails):
+    async def complete(step):
+        response = step.context.response
+        response.success = not step.kwargs["fails"]
+        response.answer = f"result from {step.name}"
+        if not response.success:
+            response.metadata["error"] = f"metadata from {step.name}"
+
+    job = _job(context, track_execution=True, steps=[
+        {"backend": "callback_step", "name": "first", "callback": complete, "fails": not current_fails},
+        {"backend": "callback_step", "name": "second", "callback": complete, "fails": current_fails},
+    ])
+    await job.start()
+    response = await job()
+    assert response.success is not current_fails
+    assert response.metadata["error"] == ("metadata from second" if current_fails else "metadata from first")
+    record, = context.get_job_status()["test"]
+    assert record["status"] == ("failed" if current_fails else "succeeded")
+    assert record["error"] == ("result from second" if current_fails else None)
+
+
+@pytest.mark.asyncio
+async def test_daily_list_records_the_full_current_answer(context):
+    job = _job(context, name="daily_list", track_execution=True)
+    job.step_specs = [(DailyListStep, {"app_context": context})]
+    response = await job(date="2026-06-01", start_date="2026-05-01")
+    assert not response.success
+    assert response.answer == "Error: date cannot be combined with start_date/end_date"
+    record, = context.get_job_status()["daily_list"]
+    assert record["error"] == response.answer
 
 
 @pytest.mark.asyncio

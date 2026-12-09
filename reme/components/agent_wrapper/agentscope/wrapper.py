@@ -349,6 +349,7 @@ class AsAgentWrapper(BaseAgentWrapper):
         raw = {"message": message}
         if kwargs.get("capture_provider_finish"):
             raw["provider_finish_reason"] = getattr(agent.model, "provider_finish_reason", None)
+            raw["provider_finish_supported"] = hasattr(agent.model, "provider_finish_reason")
         reason = message["finished_reason"]
         status = "completed"
         error = None

@@ -149,6 +149,8 @@ class BaseStep(ComponentMixin, ABC):
             del self.__dict__[key]
         self.context = RuntimeContext.from_context(context, **kwargs)
         assert self.context is not None
+        # A step may retain judgeable text in a failed response and report its diagnostic separately.
+        self.failure_reason: str | None = None
         execution = self.context.job_execution
         previous = None
         failed = False
@@ -175,6 +177,7 @@ class BaseStep(ComponentMixin, ABC):
             raise
         finally:
             if previous is not None:
+                self.context.response_error = self.failure_reason if response_failed else None
                 self.app_context.leave_job_step(
                     execution,
                     previous,

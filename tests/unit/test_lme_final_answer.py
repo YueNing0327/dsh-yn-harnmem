@@ -5,8 +5,10 @@ from datetime import datetime
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from agentscope.credential import DeepSeekCredential, OpenAICredential
 from agentscope.message import ThinkingBlock
 from agentscope.model import ChatResponse, ChatUsage, DeepSeekChatModel, OpenAIChatModel
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
@@ -69,22 +71,9 @@ class OfflineModel(DeepSeekChatModel):
     ("immediate-length", "The meeting is", "length", "completed", "Provider finish_reason=length"),
 ], ids=["normal", "budget", "blank", "length", "provider-error", "interrupt", "placeholder", "immediate-length"])
 async def test_candidate_answer(tmp_path, monkeypatch, stream, case, text, reason, native, answer):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "plugins/lme/src"))
-    step_type = import_module("reme_lme.agentic_answer").LmeAgenticAnswerStep
-    app = ApplicationContext(workspace_dir=str(tmp_path))
-    wrapper = AsAgentWrapper(app_context=app, as_llm="")
-    wrapper.as_llm = SimpleNamespace(model=OfflineModel(case, text, reason))
-    monkeypatch.setattr(wrapper, "_resolve_job_tools", lambda names: [])
-    queue = asyncio.Queue() if stream else None
-    result = Response()
-    job = (StreamJob if stream else BaseJob)(app_context=app, name="answer", track_execution=True)
-    job.step_specs = [(step_type, {"app_context": app, "agent_wrapper": wrapper})]
-    await job(query="When?", stream_queue=queue, response=result)
-    chunks = [queue.get_nowait() for _ in range(queue.qsize())] if stream else []
-
+    result, record, chunks = await run_candidate(tmp_path, monkeypatch, stream, OfflineModel(case, text, reason))
     assert result.success is (case == "normal")
     assert result.answer == answer
-    record, = app.get_job_status()["answer"]
     assert record["status"] == ("succeeded" if case == "normal" else "failed")
     if case == "provider-error":
         if stream:
@@ -117,8 +106,29 @@ async def test_candidate_answer(tmp_path, monkeypatch, stream, case, text, reaso
             )
 
 
+async def run_candidate(tmp_path, monkeypatch, stream, model):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "plugins/lme/src"))
+    step_type = import_module("reme_lme.agentic_answer").LmeAgenticAnswerStep
+    app = ApplicationContext(workspace_dir=str(tmp_path))
+    wrapper = AsAgentWrapper(app_context=app, as_llm="")
+    wrapper.as_llm = SimpleNamespace(model=model)
+    monkeypatch.setattr(wrapper, "_resolve_job_tools", lambda names: [])
+    queue = asyncio.Queue() if stream else None
+    result = Response()
+    job = (StreamJob if stream else BaseJob)(app_context=app, name="answer", track_execution=True)
+    job.step_specs = [(step_type, {"app_context": app, "agent_wrapper": wrapper})]
+    await job(query="When?", stream_queue=queue, response=result)
+    chunks = [queue.get_nowait() for _ in range(queue.qsize())] if stream else []
+
+    record, = app.get_job_status()["answer"]
+    return result, record, chunks
+
+
 class WireStream:
     """Chat Completions can send usage after the final choice."""
+
+    def __init__(self, choices):
+        self.choices = choices
 
     async def __aenter__(self):
         return self
@@ -127,7 +137,7 @@ class WireStream:
         pass
 
     async def __aiter__(self):
-        for choices in ([dict(index=0, delta=dict(content="half"), finish_reason="length")], []):
+        for choices in self.choices:
             yield ChatCompletionChunk(id="offline", created=0, model="offline", object="chat.completion.chunk",
                                       choices=choices)
 
@@ -143,9 +153,61 @@ async def test_wire_parsers_isolate_turns_and_keep_last_choice(cls):
     response = ChatCompletion(id="offline", created=0, model="offline", object="chat.completion",
                               choices=[dict(index=0, finish_reason="stop", message=dict(role="assistant", content=ANSWER))])
     first._parse_completion_response(now, response)
-    assert [part async for part in second._parse_stream_response(now, WireStream())]
+    wire = WireStream([[dict(index=0, delta=dict(content="half"), finish_reason="length")], []])
+    assert [part async for part in second._parse_stream_response(now, wire)]
     assert (first.provider_finish_reason, second.provider_finish_reason) == ("stop", "length")
     assert not hasattr(model, "provider_finish_reason")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["reply", "queue"])
+@pytest.mark.parametrize(("model_cls", "credential_cls"), [
+    (DeepSeekChatModel, DeepSeekCredential), (OpenAIChatModel, OpenAICredential),
+], ids=["deepseek", "openai"])
+@pytest.mark.parametrize("budget", [False, True], ids=["immediate", "budget"])
+async def test_missing_wire_finish_reason(tmp_path, monkeypatch, stream, model_cls, credential_cls, budget):
+    model = model_cls(credential=credential_cls(api_key="offline"), model="offline", stream=True)
+    partial = "The meeting is"
+
+    async def create(**kwargs):
+        # Reasoning-only turns consume the budget before the forced final call.
+        delta = {"content": partial}
+        if budget and kwargs.get("tool_choice") != "none":
+            delta = {"reasoning_content": "searching"}
+        return WireStream([[dict(index=0, delta=delta)]])
+
+    monkeypatch.setattr(model.client.chat.completions, "create", create)
+    monkeypatch.setattr(model, "count_tokens", AsyncMock(return_value=10))
+    try:
+        result, record, chunks = await run_candidate(tmp_path, monkeypatch, stream, model)
+    finally:
+        await model.client.close()
+    raw = result.metadata["raw"]
+    assert raw["provider_finish_reason"] is None
+    assert raw["message"]["finished_reason"] == ("exceed_max_iters" if budget else "completed")
+    assert result.metadata["response"] == partial
+    expected = BUDGET if budget else "Provider finish_reason=unknown"
+    assert result.success is False and result.answer == expected
+    assert result.metadata["status"] == "failed" and result.metadata["error"] == expected
+    assert record["status"] == "failed"
+    assert record["error"] == ("Exceeded max iterations" if budget and stream else expected)
+    if stream:
+        end, = [chunk for chunk in chunks if chunk.chunk_type == ChunkEnum.REPLY_END]
+        assert end.status == end.chunk["status"] == "failed"
+        assert end.chunk["result"] == end.chunk["error"] == expected
+        assert chunks[-1].done
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ({"provider_finish_reason": "unexpected", "provider_finish_supported": True},
+     (False, "Provider finish_reason=unexpected")),
+    ({"provider_finish_reason": None, "provider_finish_supported": False}, (True, ANSWER)),
+])
+def test_completed_reply_uses_the_backend_finish_contract(monkeypatch, raw, expected):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "plugins/lme/src"))
+    select_answer = import_module("reme_lme.agentic_answer")._answer
+    outcome = dict(status="completed", error=None, result=ANSWER, raw={**raw, "message": {"finished_reason": "completed"}})
+    assert select_answer(outcome, None) == expected
 
 
 @pytest.mark.parametrize(("reason", "native_error", "stream_error"), [

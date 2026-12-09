@@ -135,7 +135,7 @@ class BaseJob(BaseComponent):
             if execution is not None:
                 if not context.response.success:
                     status = "failed"
-                    error = context.stream_error or str(context.response.metadata.get("error") or context.response.answer)
+                    error = context.stream_error or context.response_error or str(context.response.answer)
                 elif context.stream_error is not None:
                     status, error = "failed", context.stream_error
                 elif context.stop_event is not None and context.stop_event.is_set():
