@@ -32,7 +32,7 @@ _UNSET = object()
 class Application(BaseComponent):
     """Wires components from config and runs jobs against them."""
 
-    def __init__(self, *, memory_storage: MemoryStorage | None = None, **kwargs) -> None:
+    def __init__(self, *, memory_storage: MemoryStorage | None = None, embedded: bool = False, **kwargs) -> None:
         runtime = resolve_plugin_runtime(kwargs)
         self.context = ApplicationContext(registry=runtime.registry, **runtime.config)
         self._started_components: list[BaseComponent] = []
@@ -48,12 +48,13 @@ class Application(BaseComponent):
         logger = get_logger(
             log_to_console=self.config.log_to_console,
             log_to_file=self.config.log_to_file,
-            force_init=True,
+            force_init=not embedded,
         )
         super().__init__()
-        self._init_service()
+        if not embedded:
+            self._init_service()
 
-        if self.config.enable_logo:
+        if not embedded and self.config.enable_logo:
             print_logo(self.config, self.context.service)
         logger.info(f"Initializing {self.config.app_name} Application v{__version__}")
         self._init_components()
