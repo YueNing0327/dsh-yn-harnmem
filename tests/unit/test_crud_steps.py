@@ -699,11 +699,13 @@ async def test_read_absolute_path_inside_workspace_accepted():
 
 
 @pytest.mark.asyncio
-async def test_file_io_ops_reject_outside_workspace_path():
+async def test_file_io_ops_reject_outside_workspace_path(tmp_path):
     """CRUD steps reject paths outside the workspace without side effects."""
 
     with tempfile.TemporaryDirectory() as tmp, temp_chdir(tmp):
-        outside_path = "/etc/passwd"
+        outside_file = tmp_path / "outside.md"
+        outside_file.write_text("root\n", encoding="utf-8")
+        outside_path = str(outside_file)
         _seed_md(Path(tmp), "target.md", "body\n")
         store = await _make_store({"target.md": "body\n"})
 
@@ -732,6 +734,7 @@ async def test_file_io_ops_reject_outside_workspace_path():
         move_step = crud_move.MoveStep(file_store=store)
         await move_step(src_path=outside_path, dst_path="moved.md")
         assert move_step.context.response.success is False
+        assert outside_file.read_text(encoding="utf-8") == "root\n"
 
         await store.close()
 

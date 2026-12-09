@@ -168,29 +168,29 @@ def test_build_watch_rules_fallback_literal():
     assert rules[0].path == workspace / "custom_dir"
 
 
-def test_match_file_suffix():
+def test_match_file_suffix(tmp_path):
     """match_file accepts files matching suffix under rule path."""
-    rules = [WatchRule(path=Path("/workspace/daily"), suffixes=["md"])]
-    assert match_file("/workspace/daily/2026-01-01.md", rules)
-    assert match_file("/workspace/daily/sub/note.md", rules)
-    assert not match_file("/workspace/daily/file.txt", rules)
-    assert not match_file("/workspace/other/file.md", rules)
+    rules = [WatchRule(path=tmp_path / "daily", suffixes=["md"])]
+    assert match_file(str(tmp_path / "daily/2026-01-01.md"), rules)
+    assert match_file(str(tmp_path / "daily/sub/note.md"), rules)
+    assert not match_file(str(tmp_path / "daily/file.txt"), rules)
+    assert not match_file(str(tmp_path / "other/file.md"), rules)
 
 
-def test_match_file_suffix_is_case_insensitive():
+def test_match_file_suffix_is_case_insensitive(tmp_path):
     """Configured suffixes match uppercase file extensions."""
-    rules = [WatchRule(path=Path("/workspace/resource"), suffixes=["jpg", ".png"])]
-    assert match_file("/workspace/resource/photo.JPG", rules)
-    assert match_file("/workspace/resource/sub/diagram.PNG", rules)
-    assert not match_file("/workspace/resource/photo.GIF", rules)
+    rules = [WatchRule(path=tmp_path / "resource", suffixes=["jpg", ".png"])]
+    assert match_file(str(tmp_path / "resource/photo.JPG"), rules)
+    assert match_file(str(tmp_path / "resource/sub/diagram.PNG"), rules)
+    assert not match_file(str(tmp_path / "resource/photo.GIF"), rules)
 
 
-def test_match_file_no_suffix_filter():
+def test_match_file_no_suffix_filter(tmp_path):
     """Empty suffixes list means all files match."""
-    rules = [WatchRule(path=Path("/workspace/resource"), suffixes=[])]
-    assert match_file("/workspace/resource/anything.xyz", rules)
-    assert match_file("/workspace/resource/sub/deep.pdf", rules)
-    assert not match_file("/workspace/other/file.md", rules)
+    rules = [WatchRule(path=tmp_path / "resource", suffixes=[])]
+    assert match_file(str(tmp_path / "resource/anything.xyz"), rules)
+    assert match_file(str(tmp_path / "resource/sub/deep.pdf"), rules)
+    assert not match_file(str(tmp_path / "other/file.md"), rules)
 
 
 def test_collect_existing_filters():
@@ -2397,13 +2397,13 @@ async def test_auto_resource_result_hook_is_optional_and_isolated():
 
 
 @pytest.mark.asyncio
-async def test_log_changes_step():
+async def test_log_changes_step(tmp_path):
     """LogChangesStep logs and reports count."""
 
     step = LogChangesStep()
     changes = [
-        {"change": "added", "path": "/workspace/daily/note.md"},
-        {"change": "deleted", "path": "/workspace/daily/old.md"},
+        {"change": "added", "path": str(tmp_path / "daily/note.md")},
+        {"change": "deleted", "path": str(tmp_path / "daily/old.md")},
     ]
     ctx = RuntimeContext(changes=changes)
     resp = await step(ctx)

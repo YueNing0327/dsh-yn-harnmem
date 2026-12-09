@@ -125,7 +125,7 @@ async def test_invalid_candidate_branch(prepared, name):
 
 
 @pytest.mark.asyncio
-async def test_protected_init_and_scope(prepared):
+async def test_protected_init_and_scope(prepared, tmp_path):
     app, repo, _ = prepared
     response = await app.run_job("home_commit_candidate", message="not allowed")
     assert not response.success
@@ -139,7 +139,9 @@ async def test_protected_init_and_scope(prepared):
     assert not command(repo, "diff", "--cached", "--name-only")
     readme.write_text("Plugin installation instructions\n")
     target = repo / "plugins/beam/src/link"
-    target.symlink_to("/etc/passwd")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("external file", encoding="utf-8")
+    target.symlink_to(outside)
     response = await app.run_job("home_commit_candidate", message="link")
     assert not response.success
     target.unlink()

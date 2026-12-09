@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from tempfile import gettempdir
 from urllib.request import ProxyHandler, Request, build_opener
 
 _ENV_OVERRIDES = {
@@ -65,7 +66,9 @@ def main() -> int:
     if arguments == ["--healthcheck"]:
         return healthcheck()
 
-    Path(os.environ.get("HOME", "/tmp/reme-home")).mkdir(parents=True, exist_ok=True)
+    configured_home = os.environ.get("HOME")
+    home = Path(configured_home) if configured_home else Path(gettempdir()) / "reme-home"
+    home.mkdir(parents=True, exist_ok=True)
     if not arguments:
         arguments = ["start"]
     start_actions = {"start", "-start", "--start"}

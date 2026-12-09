@@ -222,9 +222,15 @@ def test_unterminated_lines_and_snapshot_byte_limit(evidence, monkeypatch):
         memory.compare_memory(home, comparison(run, base_ref=second))
 
 
-def test_tracked_symlinks_are_not_followed(evidence):
+def test_tracked_symlinks_are_not_followed(evidence, tmp_path):
     home, run, repo, _first, second = evidence
-    (repo / "memory/link").symlink_to("/etc/passwd")
-    commit(repo, "link")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("external file", encoding="utf-8")
+    link_contents = tmp_path / "link-target.txt"
+    link_contents.write_text(outside.as_posix(), encoding="utf-8")
+    target_blob = git(repo, "hash-object", "-w", str(link_contents))
+    # Mode 120000 represents a tracked symlink even on hosts without symlink privileges.
+    git(repo, "update-index", "--add", "--cacheinfo", f"120000,{target_blob},memory/link")
+    git(repo, "commit", "-m", "link")
     with pytest.raises(ValueError, match="regular files"):
         memory.compare_memory(home, comparison(run, base_ref=second))

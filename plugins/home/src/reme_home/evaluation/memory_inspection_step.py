@@ -2,6 +2,7 @@
 
 import difflib
 import hashlib
+from pathlib import Path
 import re
 import subprocess
 
@@ -105,7 +106,8 @@ def _head(repository):
         for line in configuration.splitlines()
     ):
         raise ValueError("Partial memory repositories are unsupported")
-    if git(repository, "rev-parse", "--show-toplevel") != str(repository):
+    git_root = Path(git(repository, "rev-parse", "--show-toplevel"))
+    if git_root != repository:
         raise ValueError("Memory history must be a standalone repository")
     if git(repository, "rev-parse", "--is-shallow-repository") != "false":
         raise ValueError("Memory history must not be shallow")

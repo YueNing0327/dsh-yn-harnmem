@@ -26,7 +26,7 @@ from starlette.routing import Route
 HERE = Path(__file__).resolve().parent
 PORT = 7860
 SPACE_ID = re.compile(r"[\w-][\w.-]*/[\w-][\w.-]*", re.ASCII)
-CODEX_HOME = Path("/tmp/reme-runtime/codex")
+_DEFAULT_CODEX_HOME = "/tmp/reme-runtime/codex"
 
 
 def private_space(response):
@@ -237,7 +237,8 @@ def _checkpoint_store(config):
     server = servers.get(name)
     if server is None or server.backend != "sdk":
         raise ValueError("ModelScope requires a configured Codex SDK server")
-    if getattr(server, "codex_home", None) != str(CODEX_HOME):
+    codex_home = Path(os.environ.get("REME_MODELSCOPE_CODEX_HOME") or _DEFAULT_CODEX_HOME)
+    if getattr(server, "codex_home", None) != str(codex_home):
         raise ValueError("ModelScope requires the configured local Codex home")
     workspace = Path(config.workspace_dir)
     root = workspace / config.metadata_dir / "codex-snapshots"
@@ -248,7 +249,7 @@ def _checkpoint_store(config):
     else:
         from rollout_snapshots import RolloutSnapshots
 
-    store = RolloutSnapshots(CODEX_HOME, root)
+    store = RolloutSnapshots(codex_home, root)
     try:
         store.validate_home()
     except ValueError as error:

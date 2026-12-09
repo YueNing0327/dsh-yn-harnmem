@@ -72,7 +72,11 @@ def test_container_uses_tz_as_application_default(config, arguments, expected, t
 
 def test_container_preserves_file_config_port_and_quoted_paths(tmp_path):
     """Unset environment options preserve the file; paths survive CLI serialization."""
-    config_file = tmp_path / 'configuration "with spaces".json'
+    quoted_path = str(tmp_path / 'configuration "with spaces".json')
+    command = reme_container.start_command([], {"REME_CONFIG": quoted_path})
+    assert parse_kwargs(*command[2:])["config"] == quoted_path
+
+    config_file = tmp_path / "configuration with spaces.json"
     config_file.write_text(json.dumps({"service": {"backend": "http", "host": "0.0.0.0", "port": 8234}}))
     command = reme_container.start_command([], {"REME_CONFIG": str(config_file)})
     resolved = resolve_app_config(log_config=False, **parse_kwargs(*command[2:]))
@@ -130,6 +134,7 @@ def test_entrypoint_executes_start_and_preserves_cli_action_syntax(action, tmp_p
         reme_container.main()
 
     executable, arguments = exec_command.call_args.args
+    assert (tmp_path / "home").is_dir()
     assert executable == "reme"
     assert arguments[:2] == ["reme", "start"]
     assert parse_kwargs(*arguments[2:])["service"]["port"] == 8901
@@ -140,11 +145,13 @@ def test_entrypoint_passes_other_commands_without_shell_interpolation(tmp_path, 
     """Diagnostic commands retain their literal arguments."""
     command = ["python", "-c", "print('$HOME and `literal text`')"]
     monkeypatch.setattr(reme_container.sys, "argv", ["entrypoint", *command])
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(reme_container, "gettempdir", lambda: str(tmp_path))
     exec_command = Mock(side_effect=RuntimeError("exec called"))
     monkeypatch.setattr(reme_container.os, "execvp", exec_command)
 
     with pytest.raises(RuntimeError, match="exec called"):
         reme_container.main()
 
+    assert (tmp_path / "reme-home").is_dir()
     exec_command.assert_called_once_with("python", command)

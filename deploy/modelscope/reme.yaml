@@ -13,7 +13,7 @@ jobs:
 components:
   codex_app_server:
     default:
-      codex_home: /tmp/reme-runtime/codex
+      codex_home: ${REME_MODELSCOPE_CODEX_HOME:-/tmp/reme-runtime/codex}
   agent_wrapper:
     default:
       sandbox: ${REME_CODEX_SANDBOX:-workspace-write}

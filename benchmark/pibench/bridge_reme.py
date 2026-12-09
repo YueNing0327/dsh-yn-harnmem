@@ -52,6 +52,7 @@ import signal
 import sys
 from datetime import datetime
 from pathlib import Path
+from tempfile import gettempdir
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -202,8 +203,9 @@ class ReMeBridge:
             self.workspace_dir = Path(workspace_dir)
         else:
             # Per-persona default so two bridges can never share a memory store.
-            root = os.environ.get("REME_WORKSPACE_ROOT", "/tmp/reme_pibench_workspaces")
-            self.workspace_dir = Path(root) / user_id
+            root = os.environ.get("REME_WORKSPACE_ROOT")
+            temp_root = Path(gettempdir()) / "reme_pibench_workspaces"
+            self.workspace_dir = (Path(root).expanduser() if root else temp_root) / user_id
         self.model_name = model_name
         self.model_base_url = model_base_url
         self.model_api_key = model_api_key

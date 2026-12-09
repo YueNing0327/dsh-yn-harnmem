@@ -44,15 +44,22 @@ def test_private_entry_preserves_the_supervisor_contract(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", [None, "full-access"])
-def test_space_codex_mode_and_english_defaults(mode):
+def test_space_codex_mode_and_english_defaults(mode, tmp_path):
     """Foreground and background sessions inherit the owner's Space setting."""
     from reme.config import resolve_app_config
 
     environment = {"REME_CODEX_SANDBOX": mode} if mode else {}
-    config = resolve_app_config(config=str(space.HERE / "reme.yaml"), _environment=environment, log_config=False)
+    default_config = resolve_app_config(config=str(space.HERE / "reme.yaml"), _environment=environment, log_config=False)
+    assert default_config["components"]["codex_app_server"]["default"]["codex_home"] == "/tmp/reme-runtime/codex"
+    home = tmp_path / "local-codex"
+    config = resolve_app_config(
+        config=str(space.HERE / "reme.yaml"),
+        _environment={**environment, "REME_MODELSCOPE_CODEX_HOME": str(home)},
+        log_config=False,
+    )
     components = config["components"]
     assert config["language"] == "en"
-    assert components["codex_app_server"]["default"]["codex_home"] == "/tmp/reme-runtime/codex"
+    assert components["codex_app_server"]["default"]["codex_home"] == str(home)
     assert components["agent_wrapper"]["default"]["sandbox"] == (mode or "workspace-write")
     assert all(runtime["sandbox"] is None for runtime in components["agent_runtime"].values())
     assert components["agent_manager"]["default"]["runtime_defaults"]["sandbox"] is None
@@ -65,7 +72,7 @@ def test_modelscope_worker_binds_snapshots_to_its_configured_workspace(tmp_path,
     from reme.components.codex_app_server import SdkCodexAppServer
 
     home = tmp_path / "local/codex"
-    monkeypatch.setattr(space, "CODEX_HOME", home)
+    monkeypatch.setenv("REME_MODELSCOPE_CODEX_HOME", str(home))
     app = Application(
         workspace_dir=str(tmp_path),
         metadata_dir="custom-metadata",
@@ -93,7 +100,7 @@ def test_modelscope_validates_checkpoint_settings_during_restart(tmp_path, monke
     from reme.components.service.launch_management import LaunchArgs
 
     home = tmp_path / "local/codex"
-    monkeypatch.setattr(space, "CODEX_HOME", home)
+    monkeypatch.setenv("REME_MODELSCOPE_CODEX_HOME", str(home))
     args = {
         "config": "proactive",
         "workspace_dir": str(tmp_path),
@@ -133,7 +140,7 @@ def test_modelscope_keeps_the_active_worker_when_restart_changes_the_checkpoint_
 
     workspace = tmp_path / "workspace"
     home = tmp_path / "local/codex"
-    monkeypatch.setattr(space, "CODEX_HOME", home)
+    monkeypatch.setenv("REME_MODELSCOPE_CODEX_HOME", str(home))
     monkeypatch.setattr("reme.daemon.worker.managed_server", lambda manager, *_args, **_kwargs: manager)
     args = {
         "config": "proactive",
@@ -173,7 +180,7 @@ def test_hosted_job_defaults_follow_the_copy_across_presets(tmp_path, monkeypatc
     """Executor presets keep platform defaults and explicit job overrides."""
     pytest.importorskip("fcntl")
     home = tmp_path / "local/codex"
-    monkeypatch.setattr(space, "CODEX_HOME", home)
+    monkeypatch.setenv("REME_MODELSCOPE_CODEX_HOME", str(home))
     monkeypatch.setattr("reme.daemon.worker.managed_server", lambda manager, *_args, **_kwargs: manager)
     args = {"config": preset}
     if preset == "proactive":
