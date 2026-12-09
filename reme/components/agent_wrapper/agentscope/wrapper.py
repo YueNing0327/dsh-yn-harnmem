@@ -63,6 +63,7 @@ from ....utils.async_utils import finish_cleanup
 from ...as_llm import BaseAsLLM
 from ...as_llm.hosted_search import SearchModelMixin
 from ..base_agent_wrapper import BaseAgentWrapper
+from .provider_finish import observe_provider_finish
 from .session_store import AsSessionStore, record_chunk, record_end, record_inputs
 from .state_io import AsStateHandler
 
@@ -300,6 +301,8 @@ class AsAgentWrapper(BaseAgentWrapper):
             model = model.for_turn(hosted_tools, kwargs.get("effort"))
         elif hosted_tools:
             raise ValueError("Hosted web_search requires an openai_response or anthropic model.")
+        if kwargs.get("capture_provider_finish"):
+            model = observe_provider_finish(model)
         job_tools: list[str] = kwargs.get("job_tools", [])
         resolved_jobs = self._resolve_job_tools(job_tools)
         tool_context_id = kwargs.get("tool_context_id")
@@ -344,6 +347,8 @@ class AsAgentWrapper(BaseAgentWrapper):
 
         message = last_msg.model_dump(mode="json")
         raw = {"message": message}
+        if kwargs.get("capture_provider_finish"):
+            raw["provider_finish_reason"] = getattr(agent.model, "provider_finish_reason", None)
         reason = message["finished_reason"]
         status = "completed"
         error = None

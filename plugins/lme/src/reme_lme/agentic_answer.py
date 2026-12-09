@@ -2,10 +2,40 @@
 
 import os
 
-from reme.schema import collect_reply
+from reme.enumeration import ChunkEnum
+from reme.schema import AgentReply, StreamChunk, collect_reply
 from reme.steps.base_step import BaseStep
 from reme.steps.index._dedup import _ToolContextDedupMixin
 from reme.utils.counter import global_counter_inc
+
+_BUDGET_ERROR = "AgentScope reply ended: exceed_max_iters"
+_BUDGET_PLACEHOLDER = "The maximum reasoning-acting iterations are exceeded."
+
+
+def _answer(outcome: AgentReply, stream_error: str | None) -> tuple[bool, str]:
+    """Choose judge text independently of the native execution status."""
+    raw = outcome["raw"]
+    native = (raw.get("message") or {}) if "provider_finish_reason" in raw else {}
+    reason = raw.get("provider_finish_reason")
+    text = outcome["result"].strip()
+    diagnostic = outcome["error"] or stream_error
+    if native.get("error"):
+        return False, diagnostic or native["error"].get("message") or "AgentScope reply failed"
+    if reason is not None and reason != "stop":
+        return False, diagnostic or f"Provider finish_reason={reason}"
+    if not text or text in (_BUDGET_PLACEHOLDER, _BUDGET_ERROR):
+        return False, diagnostic or "No final answer"
+    if (
+        outcome["status"] == "failed"
+        and native.get("finished_reason") == "exceed_max_iters"
+        and outcome["error"] == _BUDGET_ERROR
+        and reason == "stop"
+        and stream_error is None
+    ):
+        return False, text
+    if native and outcome["status"] != "completed":
+        return False, diagnostic or f"AgentScope reply ended: {native.get('finished_reason')}"
+    return outcome["status"] == "completed" and diagnostic is None, diagnostic or text
 
 
 class LmeAgenticAnswerStep(BaseStep):
@@ -55,20 +85,53 @@ class LmeAgenticAnswerStep(BaseStep):
         wrapper_kwargs = {
             "system_prompt": sys_prompt,
             "job_tools": list(self.JOB_TOOLS),
+            "capture_provider_finish": True,
             "react_config": {"max_iters": self.MAX_ITERATION},
             "tool_context_id": tool_context_id,
         }
         if injected_job_kwargs := self._injected_job_kwargs(f"{query}(query time: {query_time})"):
             wrapper_kwargs["injected_job_kwargs"] = injected_job_kwargs
 
+        # The expected budget ERROR remains on the real queue. Track other errors
+        # separately so a later budget event cannot hide a transport failure.
+        stream_error = self.context.stream_error
+
+        def observe_error(kind, metadata, payload):
+            nonlocal stream_error
+            if (
+                kind == ChunkEnum.ERROR
+                and metadata.get("will_retry") is not True
+                and (metadata.get("native") or {}).get("type") != "EXCEED_MAX_ITERS"
+            ):
+                stream_error = str(payload)
+
+        async def forward(chunk: StreamChunk):
+            observe_error(chunk.chunk_type, chunk.metadata, chunk.chunk)
+            if chunk.chunk_type == ChunkEnum.REPLY_END and isinstance(chunk.chunk, dict):
+                outcome = chunk.chunk
+                success, answer = _answer(outcome, stream_error)
+                if not success and "provider_finish_reason" in outcome["raw"]:
+                    status = "failed" if outcome["status"] == "completed" else outcome["status"]
+                    error = outcome["error"] or stream_error or answer
+                    chunk = chunk.model_copy(
+                        update={
+                            "status": status,
+                            "chunk": {**outcome, "status": status, "error": error, "result": answer},
+                            "metadata": {**chunk.metadata, "error": error},
+                        },
+                    )
+            await self.context.add_stream_chunk(chunk)
+
         try:
             if self.context.stream:
                 result = await collect_reply(
                     self.agent_wrapper.reply_stream(query, **wrapper_kwargs),
-                    on_chunk=self.context.add_stream_chunk,
+                    on_chunk=forward,
                 )
             else:
                 result = await self.agent_wrapper.reply(query, **wrapper_kwargs)
+                for event in result["events"]:
+                    observe_error(event["chunk_type"], event["metadata"], event["chunk"])
         finally:
             if self.app_context is not None:
                 self.app_context.metadata.get(_ToolContextDedupMixin.TOOL_CONTEXTS_KEY, {}).pop(tool_context_id, None)
@@ -77,8 +140,7 @@ class LmeAgenticAnswerStep(BaseStep):
 
         self.logger.debug(f"[{self.name}] response: {text!r}")
 
-        self.context.response.success = result["status"] == "completed" and self.context.stream_error is None
-        self.context.response.answer = result["error"] or text
+        self.context.response.success, self.context.response.answer = _answer(result, stream_error)
         self.context.response.metadata.update(
             {
                 "query": query,
