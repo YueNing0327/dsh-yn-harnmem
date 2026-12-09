@@ -14,7 +14,11 @@ jobs:
     watch_suffixes: [md, jsonl]
     parameters:
       type: object
-      properties: {}
+      properties:
+        persist:
+          type: boolean
+          default: true
+          description: Write an on-disk checkpoint after indexing.
     steps:
       - backend: init_changes_step
         monitor_type: file_store

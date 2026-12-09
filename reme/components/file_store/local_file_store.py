@@ -122,6 +122,9 @@ class LocalFileStore(BaseFileStore):
         self.encoding = encoding
         self.store_version = store_version
         self.file_chunks: dict[str, FileChunk] = {}
+        self._persisted_chunk_lines: dict[str, str] = {}
+        self._persisted_chunk_objects: dict[str, FileChunk] = {}
+        self._dirty_chunk_ids: set[str] = set()
         self.chunks_path = self.component_metadata_path / f"file_chunks_{self.name}_{self.store_version}.jsonl.zst"
         self._keyword_repair_path = self.component_metadata_path / f"keyword_repair_{self.name}_{self.store_version}"
         self._keyword_indexed_text: dict[str, str] = {}
@@ -198,6 +201,9 @@ class LocalFileStore(BaseFileStore):
             else:
                 await self.dump()
         self.file_chunks.clear()
+        self._persisted_chunk_lines.clear()
+        self._persisted_chunk_objects.clear()
+        self._dirty_chunk_ids.clear()
         self._keyword_indexed_text.clear()
         await super()._close()
 
@@ -249,6 +255,7 @@ class LocalFileStore(BaseFileStore):
             f"{len(chunk.embedding)} != {self.embedding_store.dimensions}; re-embedding",
         )
         chunk.embedding = None
+        self._dirty_chunk_ids.add(chunk.id)
         return True
 
     def _drop_stale_embeddings(self, chunks: Iterable[FileChunk], context: str) -> None:
@@ -301,6 +308,8 @@ class LocalFileStore(BaseFileStore):
         """Load chunks from the JSONL file into memory; missing file is a no-op."""
         started_at = time.monotonic()
         chunk_load_started_at = time.monotonic()
+        self._persisted_chunk_lines.clear()
+        self._persisted_chunk_objects.clear()
         if self.chunks_path.exists():
             try:
                 for line in read_jsonl_zst(self.chunks_path, self.encoding):
@@ -517,6 +526,7 @@ class LocalFileStore(BaseFileStore):
                 for start in range(0, len(chunks), 512):
                     for chunk in chunks[start : start + 512]:
                         chunk.embedding = None
+                        self._dirty_chunk_ids.add(chunk.id)
                     await asyncio.sleep(0)
                 await self._reset_vector_index()
                 if self.embedding_store is not None:
@@ -645,7 +655,10 @@ class LocalFileStore(BaseFileStore):
             next_percent = _PROGRESS_LOG_PERCENT_STEP
             for start in range(0, total, batch_size):
                 batch = missing[start : start + batch_size]
-                await self.embedding_store.get_node_embeddings(batch)
+                try:
+                    await self.embedding_store.get_node_embeddings(batch)
+                finally:
+                    self._dirty_chunk_ids.update(chunk.id for chunk in batch)
                 self._drop_stale_embeddings(batch, "backfill")
                 processed += len(batch)
                 filled += sum(1 for chunk in batch if chunk.embedding is not None)
@@ -860,22 +873,34 @@ class LocalFileStore(BaseFileStore):
             # old. Keep a rebuild marker until startup repairs and persists them.
             if self.keyword_index and self._keyword_pending_paths:
                 await complete_in_thread(self._keyword_repair_path.touch)
-            # Keep snapshotting synchronous so concurrent mutation cannot produce a
-            # mixed-generation checkpoint. Move it off-loop only if profiling shows
-            # this copy, rather than serialization/compression, is a material stall.
-            chunks = tuple(chunk.model_copy(deep=True) for chunk in self.file_chunks.values())
-            await complete_in_thread(self._dump_chunks_sync, chunks)
-            self.logger.info(f"Saved {len(self.file_chunks)} chunks to {self.chunks_path}")
+            # Replacement chunks are detected by identity. In-place embedding
+            # changes mark their IDs explicitly. The worker sees immutable text.
+            dirty_ids = self._dirty_chunk_ids
+            self._dirty_chunk_ids = set()
+            try:
+                objects = dict(self.file_chunks)
+                changed = not self.chunks_path.exists() or list(self._persisted_chunk_lines) != list(objects)
+                lines: dict[str, str] = {}
+                for chunk_id, chunk in objects.items():
+                    if chunk_id in dirty_ids or self._persisted_chunk_objects.get(chunk_id) is not chunk:
+                        lines[chunk_id] = self._serialize_chunk(chunk)
+                        changed = True
+                    else:
+                        lines[chunk_id] = self._persisted_chunk_lines[chunk_id]
+                if changed:
+                    await complete_in_thread(self._dump_chunks_sync, tuple(lines.values()))
+                    self._persisted_chunk_objects = objects
+                    self._persisted_chunk_lines = lines
+                    self.logger.info(f"Saved {len(lines)} chunks to {self.chunks_path}")
+            except (Exception, asyncio.CancelledError):
+                self._dirty_chunk_ids.update(dirty_ids)
+                raise
         except Exception as e:
             self.logger.exception(f"Failed to write {self.chunks_path}: {e}")
             raise
 
-    def _dump_chunks_sync(self, chunks: tuple[FileChunk, ...]) -> None:
-        write_jsonl_zst(
-            self.chunks_path,
-            (self._serialize_chunk(chunk) for chunk in chunks),
-            self.encoding,
-        )
+    def _dump_chunks_sync(self, lines: tuple[str, ...]) -> None:
+        write_jsonl_zst(self.chunks_path, lines, self.encoding)
 
     @BaseFileStore.serialized
     async def dump(self) -> None:
@@ -1019,6 +1044,7 @@ class LocalFileStore(BaseFileStore):
                 self._reuse_or_queue_embedding(c, cached, needs_embed)
                 node.chunk_ids.append(c.id)
                 self.file_chunks[c.id] = c
+                self._dirty_chunk_ids.add(c.id)
                 if c.text:
                     keyword_docs[c.id] = c.text
             new_nodes.append(node)
@@ -1137,6 +1163,9 @@ class LocalFileStore(BaseFileStore):
     async def clear(self) -> None:
         assert self.file_graph is not None
         self.file_chunks.clear()
+        self._persisted_chunk_objects.clear()
+        self._persisted_chunk_lines.clear()
+        self._dirty_chunk_ids.clear()
         self.chunks_path.unlink(missing_ok=True)
         if self.keyword_index:
             await self.keyword_index.clear()

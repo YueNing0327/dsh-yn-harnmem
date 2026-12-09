@@ -33,6 +33,27 @@ from ...core.registry import R
 from ...utils.async_utils import complete_in_thread
 
 
+class _AppendArray:
+    """A typed buffer that copies existing values only when capacity grows."""
+
+    def __init__(self, values: np.ndarray):
+        self.buffer = values
+        self.size = values.size
+
+    @property
+    def values(self) -> np.ndarray:
+        return self.buffer[: self.size]
+
+    def extend(self, values: list | tuple) -> None:
+        end = self.size + len(values)
+        if end > self.buffer.size:
+            buffer = np.empty(max(end, self.buffer.size * 2), dtype=self.buffer.dtype)
+            buffer[: self.size] = self.values
+            self.buffer = buffer
+        self.buffer[self.size : end] = values
+        self.size = end
+
+
 @R.register("bm25")
 class BM25Index(BaseKeywordIndex):
     """BM25 inverted index with lazy deletion and on-disk persistence."""
@@ -46,19 +67,31 @@ class BM25Index(BaseKeywordIndex):
         self.vocab: dict[str, int] = {}
         self._doc_ids: list[str] = []
         self._doc_id_to_idx: dict[str, int] = {}
-        self._doc_lens: np.ndarray = np.zeros(0, dtype=np.int32)
+        self._doc_lengths = _AppendArray(np.empty(0, dtype=np.int32))
         self._total_len = 0
-        self._deleted: np.ndarray = np.zeros(0, dtype=bool)
+        self._deleted_slots = _AppendArray(np.empty(0, dtype=bool))
         self._doc_token_ids: list[np.ndarray] = []
 
-        self._posting_doc_idxs: dict[int, np.ndarray] = {}
-        self._posting_tfs: dict[int, np.ndarray] = {}
+        self._posting_doc_idxs: dict[int, _AppendArray] = {}
+        self._posting_tfs: dict[int, _AppendArray] = {}
 
         # IDF cache; invalidated whenever live-doc count or postings change.
         self._idf_cache: dict[int, float] = {}
         self._dump_lock = asyncio.Lock()
 
     # -- Properties -----------------------------------------------------------
+
+    @property
+    def _doc_lens(self) -> np.ndarray:
+        return self._doc_lengths.values
+
+    @_doc_lens.setter
+    def _doc_lens(self, values: np.ndarray) -> None:
+        self._doc_lengths = _AppendArray(values)
+
+    @property
+    def _deleted(self) -> np.ndarray:
+        return self._deleted_slots.values
 
     @property
     def index_file(self) -> Path:
@@ -123,22 +156,24 @@ class BM25Index(BaseKeywordIndex):
     @property
     def doc_meta(self) -> dict[str, dict]:
         """Per-live-doc length and unique token_id set, keyed by doc_id."""
+        lengths, deleted = self._doc_lens, self._deleted
         return {
             self._doc_ids[idx]: {
-                "len": int(self._doc_lens[idx]),
+                "len": int(lengths[idx]),
                 "token_ids": {int(t) for t in self._doc_token_ids[idx]},
             }
             for idx in range(len(self._doc_ids))
-            if not self._deleted[idx]
+            if not deleted[idx]
         }
 
     @property
     def inverted_index(self) -> dict[int, dict[str, int]]:
         """Readable view of postings: token_id -> {doc_id: tf}, deleted skipped."""
         out: dict[int, dict[str, int]] = {}
+        deleted = self._deleted
         for tid, doc_idxs in self._posting_doc_idxs.items():
-            tfs = self._posting_tfs[tid]
-            posting = {self._doc_ids[int(i)]: int(tf) for i, tf in zip(doc_idxs, tfs) if not self._deleted[int(i)]}
+            tfs = self._posting_tfs[tid].values
+            posting = {self._doc_ids[int(i)]: int(tf) for i, tf in zip(doc_idxs.values, tfs) if not deleted[int(i)]}
             if posting:
                 out[tid] = posting
         return out
@@ -178,7 +213,7 @@ class BM25Index(BaseKeywordIndex):
         if doc_idxs is None or doc_idxs.size == 0:
             self._idf_cache[token_id] = 0.0
             return 0.0
-        df = int((~self._deleted[doc_idxs]).sum())
+        df = int((~self._deleted[doc_idxs.values]).sum())
         if n_docs is None:
             n_docs = self.n_docs
         idf = math.log(1 + (n_docs - df + 0.5) / (df + 0.5)) if df else 0.0
@@ -210,22 +245,20 @@ class BM25Index(BaseKeywordIndex):
             return
         self._doc_ids.extend(new_doc_ids)
         self._doc_token_ids.extend(new_doc_token_ids)
-        self._doc_lens = np.concatenate([self._doc_lens, np.array(new_doc_lens, dtype=np.int32)])
-        self._deleted = np.concatenate([self._deleted, np.zeros(len(new_doc_ids), dtype=bool)])
-        self._total_len += int(self._doc_lens[-len(new_doc_ids) :].sum())
+        self._doc_lengths.extend(new_doc_lens)
+        self._deleted_slots.extend([False] * len(new_doc_ids))
+        self._total_len += sum(new_doc_lens)
 
     def _extend_postings(self, pending: dict[int, list[tuple[int, int]]]) -> None:
         """Append pending (doc_idx, tf) pairs to each token's posting list."""
         for tid, items in pending.items():
-            n = len(items)
-            new_idxs = np.fromiter((idx for idx, _ in items), dtype=np.int32, count=n)
-            new_tfs = np.fromiter((tf for _, tf in items), dtype=np.int32, count=n)
+            doc_idxs, tfs = zip(*items)
             if tid in self._posting_doc_idxs:
-                self._posting_doc_idxs[tid] = np.concatenate([self._posting_doc_idxs[tid], new_idxs])
-                self._posting_tfs[tid] = np.concatenate([self._posting_tfs[tid], new_tfs])
+                self._posting_doc_idxs[tid].extend(doc_idxs)
+                self._posting_tfs[tid].extend(tfs)
             else:
-                self._posting_doc_idxs[tid] = new_idxs
-                self._posting_tfs[tid] = new_tfs
+                self._posting_doc_idxs[tid] = _AppendArray(np.asarray(doc_idxs, dtype=np.int32))
+                self._posting_tfs[tid] = _AppendArray(np.asarray(tfs, dtype=np.int32))
 
     def _encode_query(self, query: str) -> list[int]:
         """Tokenize query; drop OOV terms; deduplicate while preserving order."""
@@ -301,9 +334,10 @@ class BM25Index(BaseKeywordIndex):
         size = self._doc_lens.size if candidate_idxs is None else candidate_idxs.size
         scores = np.zeros(size, dtype=np.float32)
         for tid in query_ids:
-            posting_idxs = self._posting_doc_idxs.get(tid)
-            if posting_idxs is None or posting_idxs.size == 0:
+            posting = self._posting_doc_idxs.get(tid)
+            if posting is None or posting.size == 0:
                 continue
+            posting_idxs = posting.values
             idf = self._get_idf(tid, n_docs)
             if idf == 0.0:
                 continue
@@ -322,7 +356,7 @@ class BM25Index(BaseKeywordIndex):
                     continue
 
             doc_idxs = posting_idxs[posting_positions]
-            tfs = self._posting_tfs[tid][posting_positions].astype(np.float32)
+            tfs = self._posting_tfs[tid].values[posting_positions].astype(np.float32)
             doc_lens = self._doc_lens[doc_idxs].astype(np.float32)
             # Each doc_idx appears at most once per posting list (Counter dedups
             # within a doc, and updates allocate fresh idxs), so fancy-index
@@ -396,9 +430,9 @@ class BM25Index(BaseKeywordIndex):
             "doc_lens": self._doc_lens.copy(),
             "deleted": self._deleted.copy(),
             "doc_token_ids": [token_ids.copy() for token_ids in self._doc_token_ids],
-            "posting_doc_idxs": {token_id: doc_idxs.copy() for token_id, doc_idxs in self._posting_doc_idxs.items()},
+            "posting_doc_idxs": {token_id: doc_idxs.values.copy() for token_id, doc_idxs in self._posting_doc_idxs.items()},
             "posting_tfs": {
-                token_id: term_frequencies.copy() for token_id, term_frequencies in self._posting_tfs.items()
+                token_id: term_frequencies.values.copy() for token_id, term_frequencies in self._posting_tfs.items()
             },
             "k1": self.k1,
             "b": self.b,
@@ -413,13 +447,13 @@ class BM25Index(BaseKeywordIndex):
         self.vocab = data["vocab"]
         self._doc_ids = data["doc_ids"]
         self._doc_id_to_idx = data["doc_id_to_idx"]
-        self._doc_lens = data["doc_lens"]
-        self._deleted = data["deleted"]
+        self._doc_lengths = _AppendArray(data["doc_lens"])
+        self._deleted_slots = _AppendArray(data["deleted"])
         # Derived state: old snapshots remain valid without a format change.
         self._total_len = int(self._doc_lens[~self._deleted].sum())
         self._doc_token_ids = data["doc_token_ids"]
-        self._posting_doc_idxs = data["posting_doc_idxs"]
-        self._posting_tfs = data["posting_tfs"]
+        self._posting_doc_idxs = {tid: _AppendArray(values) for tid, values in data["posting_doc_idxs"].items()}
+        self._posting_tfs = {tid: _AppendArray(values) for tid, values in data["posting_tfs"].items()}
         self.k1 = data.get("k1", 1.5)
         self.b = data.get("b", 0.75)
         self._idf_cache = {}
@@ -474,9 +508,9 @@ class BM25Index(BaseKeywordIndex):
             self.vocab = {}
             self._doc_ids = []
             self._doc_id_to_idx = {}
-            self._doc_lens = np.zeros(0, dtype=np.int32)
+            self._doc_lengths = _AppendArray(np.zeros(0, dtype=np.int32))
             self._total_len = 0
-            self._deleted = np.zeros(0, dtype=bool)
+            self._deleted_slots = _AppendArray(np.zeros(0, dtype=bool))
             self._doc_token_ids = []
             self._posting_doc_idxs = {}
             self._posting_tfs = {}
@@ -495,7 +529,7 @@ class BM25Index(BaseKeywordIndex):
 
     def _compact_vocab(self, active_mask: np.ndarray) -> tuple[dict[str, int], dict[int, int]]:
         """Keep only tokens still referenced by a live doc; renumber contiguously."""
-        used_tids = {tid for tid, doc_idxs in self._posting_doc_idxs.items() if active_mask[doc_idxs].any()}
+        used_tids = {tid for tid, doc_idxs in self._posting_doc_idxs.items() if active_mask[doc_idxs.values].any()}
         new_vocab: dict[str, int] = {}
         old_to_new: dict[int, int] = {}
         for token, old_tid in self.vocab.items():
@@ -517,10 +551,11 @@ class BM25Index(BaseKeywordIndex):
         for tid, doc_idxs in self._posting_doc_idxs.items():
             if tid not in old_tid_to_new:
                 continue
-            mask = active_mask[doc_idxs]
+            indices = doc_idxs.values
+            mask = active_mask[indices]
             new_tid = old_tid_to_new[tid]
-            new_idxs[new_tid] = old_to_new_idx[doc_idxs[mask]].astype(np.int32, copy=False)
-            new_tfs[new_tid] = self._posting_tfs[tid][mask].astype(np.int32, copy=False)
+            new_idxs[new_tid] = old_to_new_idx[indices[mask]]
+            new_tfs[new_tid] = self._posting_tfs[tid].values[mask]
         return new_idxs, new_tfs
 
     def _compact_docs(
@@ -561,10 +596,10 @@ class BM25Index(BaseKeywordIndex):
         self.vocab = new_vocab
         self._doc_ids = new_doc_ids
         self._doc_id_to_idx = {doc_id: i for i, doc_id in enumerate(new_doc_ids)}
-        self._doc_lens = self._doc_lens[active_mask].astype(np.int32, copy=True)
+        self._doc_lengths = _AppendArray(self._doc_lens[active_mask].astype(np.int32, copy=True))
         self._total_len = int(self._doc_lens.sum())
-        self._deleted = np.zeros(n_active, dtype=bool)
+        self._deleted_slots = _AppendArray(np.zeros(n_active, dtype=bool))
         self._doc_token_ids = new_doc_token_ids
-        self._posting_doc_idxs = new_posting_idxs
-        self._posting_tfs = new_posting_tfs
+        self._posting_doc_idxs = {tid: _AppendArray(values) for tid, values in new_posting_idxs.items()}
+        self._posting_tfs = {tid: _AppendArray(values) for tid, values in new_posting_tfs.items()}
         self._idf_cache = {}

@@ -368,6 +368,7 @@ async def evaluate_item(item: dict, eval_config: dict, item_index: int, eval_onl
                 ):
                     dream_date = prev_dt.strftime("%Y-%m-%d")
                     if dream_date not in dream_dates_triggered:
+                        await app.run_job("index_update", persist=False)
                         logger.info(f"[Item {item_index}] Triggering dream for date={dream_date}")
                         try:
                             dream_resp = await app.run_job(
@@ -388,7 +389,7 @@ async def evaluate_item(item: dict, eval_config: dict, item_index: int, eval_onl
                                 logger.warning(f"[Item {item_index}] Dream failed for {dream_date}: {e}")
                         dream_dates_triggered.add(dream_date)
                         # Index update after dream to pick up new digest nodes
-                        await app.run_job("index_update")
+                        await app.run_job("index_update", persist=False)
 
                 # Format and ingest the session
                 formatted_msgs = format_messages_for_reme(messages, session_dt)
@@ -409,10 +410,10 @@ async def evaluate_item(item: dict, eval_config: dict, item_index: int, eval_onl
                         f"[Item {item_index}] auto_memory failed for session {session_id}: {resp.answer}",
                     )
 
-                # Manual index update after each session
-                await app.run_job("index_update")
-
                 prev_dt = session_dt
+
+            # Publish the remaining sessions together at the question cutoff.
+            await app.run_job("index_update", persist=False)
 
             # ── Phase 2: Final dream for the last day ─────────────────
             if dream_available and prev_dt is not None:
@@ -434,7 +435,7 @@ async def evaluate_item(item: dict, eval_config: dict, item_index: int, eval_onl
                             logger.warning(f"[Item {item_index}] Final dream failed: {e}")
                     dream_dates_triggered.add(last_dream_date)
                     # Index update after final dream
-                    await app.run_job("index_update")
+                    await app.run_job("index_update", persist=False)
 
             # ── Phase 3: Digest update ────────────────────────────────
             await app.run_job("digest_update")
