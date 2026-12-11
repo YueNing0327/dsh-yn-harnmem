@@ -1,20 +1,4 @@
-"""Markdown file chunker — frontmatter + document link graph + AST tree chunks.
-
-When ``embed_toc`` is enabled, a chunk that starts inside a section carries
-only that section's ancestor heading breadcrumb. Sibling headings remain in
-the document stream and are stored once, avoiding the quadratic growth caused
-by repeating the complete document outline in every chunk.
-
-Pipeline: count headings without an AST → use plain-text byte chunks when the
-configured section limit is exceeded; otherwise build a mistletoe AST →
-``MdNode`` tree (sections nest by heading level) → recursively chunk children
-and merge adjacent small subtrees at their parent. Leaf blocks (table / code /
-list / paragraph) split on internal boundaries and each piece is annotated
-``[Part X/N]``. Wikilink extraction is
-delegated to :class:`reme.utils.documents.wikilink_handler.WikilinkHandler` —
-the single source of truth for ``[[...]]`` syntax. Relative Markdown inline
-links are resolved separately into the same graph without a block AST.
-"""
+"""Markdown chunks bounded by sections, with source lines and atomic blocks."""
 
 import re
 from dataclasses import dataclass, field
@@ -24,84 +8,32 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
-
 from .default_file_chunker import DefaultFileChunker, InvalidEncodingPolicy
 from ...core.registry import R
-from ...schema import (
-    FileChunk,
-    FileFrontMatter,
-    FileNode,
-)
-from ...utils.documents.markdown_parser import MARKDOWN_PARSE_LOCK
+from ...schema import FileChunk, FileFrontMatter, FileNode
+from ...utils.documents.markdown_parser import MARKDOWN_PARSE_LOCK, markdown_file_links
 from ...utils.documents.wikilink_handler import WikilinkHandler
-from ...utils.documents.markdown_parser import markdown_file_links
 
-# -- AST node + helpers ---------------------------------------------------
-
+_LIST_HEADING = re.compile(r"清单|索引|目录|\b(?:checklist|index|contents|list)\b", re.IGNORECASE)
+_SENTENCE_END = re.compile(r"[。！？；]")
+_LONG_CHUNK_THRESHOLD = 600
 _ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$)")
 _SETEXT_HEADING_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
-_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_FENCE_RE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})")
 
 
 @dataclass
-class MdNode:
-    """``root`` / ``section`` (heading + children until equal-or-shallower
-    heading) / ``body`` (one mistletoe block; ``block`` keeps the original).
+class Section:
+    """One contiguous region between headings. Indices are zero-based per file."""
 
-    ``text`` is the rendered subtree (own heading excluded for sections).
-    Line ranges span the full subtree.
-    """
-
-    kind: str  # "root" | "section" | "body"
-    heading: str | None = None
-    level: int = 0
-    children: list["MdNode"] = field(default_factory=list)
-    block: Any = None
-    text: str = ""
-    start_line: int = 0
-    end_line: int = 0
-
-
-def _heading_text(node: Any, renderer) -> str:
-    """Heading text without `#` markers (for outline)."""
-    rendered = renderer.render(node).rstrip("\n")
-    if rendered.startswith("#"):
-        return rendered.lstrip("#").strip()
-    return rendered.split("\n", 1)[0].strip()
-
-
-def _finalize(n: MdNode) -> None:
-    """Bottom-up pass: propagate line ranges, populate ``n.text`` (rendered
-    subtree, own heading excluded for sections)."""
-    parts: list[str] = []
-    for c in n.children:
-        _finalize(c)
-        if c.kind == "section":
-            heading = f"{'#' * c.level} {c.heading or ''}"
-            parts.append(f"{heading}\n\n{c.text}" if c.text else heading)
-        elif c.text:
-            parts.append(c.text)
-    if n.children:
-        first = n.children[0].start_line
-        n.start_line = min(n.start_line, first) if n.start_line else first
-        n.end_line = max(c.end_line for c in n.children)
-    elif n.end_line < n.start_line:
-        n.end_line = n.start_line
-    if n.kind != "body":
-        n.text = "\n\n".join(parts)
-
-
-def _toc_join(*parts: str) -> str:
-    """Concatenate TOC fragments with ``\\n\\n``, skipping empty ones."""
-    return "\n\n".join(p for p in parts if p)
-
-
-# -- Chunker --------------------------------------------------------------
+    headings: tuple[str, ...] = ()
+    blocks: list[Any] = field(default_factory=list)
+    heading_line: int = 0
 
 
 @R.register("markdown")
 class MarkdownFileChunker(DefaultFileChunker):
-    """Markdown chunker with breadcrumb context and adjacent-section packing."""
+    """Pack source text into character-bounded chunks within a Markdown section."""
 
     def __init__(
         self,
@@ -112,6 +44,7 @@ class MarkdownFileChunker(DefaultFileChunker):
         include_frontmatter_in_metadata: bool = False,
         include_frontmatter_keys_in_metadata: list[str] | None = None,
         *,
+        chunk_char_size: int = 250,
         invalid_encoding_policy: InvalidEncodingPolicy = "replace",
         **kwargs,
     ):
@@ -122,6 +55,7 @@ class MarkdownFileChunker(DefaultFileChunker):
             **kwargs,
         )
         self.embed_toc = embed_toc
+        self.chunk_char_size = min(250, max(1, chunk_char_size))
         self.max_ast_sections = max(0, max_ast_sections) if max_ast_sections is not None else None
         self.include_frontmatter_in_metadata = include_frontmatter_in_metadata
         self.include_frontmatter_keys_in_metadata = list(include_frontmatter_keys_in_metadata or [])
@@ -131,28 +65,24 @@ class MarkdownFileChunker(DefaultFileChunker):
         front_matter, content, line_offset = self._parse_front_matter(text)
 
         chunks: list[FileChunk] = []
-        if content and content.strip():
-            section_count = self._count_sections(content, stop_after=self.max_ast_sections)
-            if self.max_ast_sections is not None and section_count > self.max_ast_sections:
-                self.logger.info(
-                    f"Markdown AST skipped for {rel_path}: sections>{self.max_ast_sections}; "
-                    "using plain-text chunking",
-                )
+        if content.strip():
+            limit = self.max_ast_sections
+            if limit is not None and self._count_sections(content, stop_after=limit) > limit:
+                self.logger.info(f"Markdown AST skipped for {rel_path}: sections>{limit}; using plain-text chunking")
                 chunks = self._chunk_plain_text(content, rel_path, line_offset)
             else:
-                from mistletoe.markdown_renderer import MarkdownRenderer
                 from mistletoe.block_token import Document
+                from mistletoe.markdown_renderer import MarkdownRenderer
 
                 with MARKDOWN_PARSE_LOCK, MarkdownRenderer() as renderer:
-                    tree = self._build_tree(Document(content), renderer, line_offset=line_offset)
-                    chunks = self._chunk_node(tree, (), rel_path, renderer)
+                    chunks = self._chunk_sections(content, Document(content), renderer, rel_path, line_offset)
             if self.include_frontmatter_in_metadata:
                 chunk_metadata = self._chunk_metadata(
                     front_matter,
                     allow_keys=self.include_frontmatter_keys_in_metadata or None,
                 )
                 for chunk in chunks:
-                    chunk.metadata = chunk_metadata.copy()
+                    chunk.metadata = {**chunk_metadata, **chunk.metadata}
 
         links = WikilinkHandler.extract_links(content, rel_path) if content else []
         seen_links = {(link.target_path, link.target_anchor) for link in links}
@@ -161,6 +91,7 @@ class MarkdownFileChunker(DefaultFileChunker):
                 links.append(link)
                 seen_links.add((link.target_path, link.target_anchor))
 
+        FileChunk.assign_content_ids(chunks)
         node = FileNode(
             path=rel_path,
             st_mtime=file_path.stat().st_mtime,
@@ -225,17 +156,16 @@ class MarkdownFileChunker(DefaultFileChunker):
             for chunk in chunks:
                 chunk.start_line += line_offset
                 chunk.end_line += line_offset
-                chunk.set_hash_id()
         return chunks
 
     @staticmethod
     def _parse_front_matter(text: str) -> tuple[FileFrontMatter, str, int]:
-        """Parse YAML frontmatter, returning 1-based line offset for body AST lines.
+        """Parse YAML frontmatter, returning the number of removed source lines.
 
         Invalid YAML is ignored so a single bad frontmatter block does not
         prevent indexing the markdown body.
         """
-        lines = text.splitlines(keepends=True)
+        lines = text.split("\n")
         if not lines or lines[0].strip() != "---":
             return FileFrontMatter(), text, 0
 
@@ -245,13 +175,13 @@ class MarkdownFileChunker(DefaultFileChunker):
 
         front_matter = FileFrontMatter()
         try:
-            data = yaml.safe_load("".join(lines[1:close_idx]).strip()) or {}
+            data = yaml.safe_load("\n".join(lines[1:close_idx]).strip()) or {}
             if isinstance(data, dict):
                 front_matter = FileFrontMatter(**data)
         except (yaml.YAMLError, TypeError, ValidationError):
             front_matter = FileFrontMatter()
 
-        return front_matter, "".join(lines[close_idx + 1 :]), close_idx + 1
+        return front_matter, "\n".join(lines[close_idx + 1 :]), close_idx + 1
 
     @staticmethod
     def _chunk_metadata(
@@ -267,375 +197,123 @@ class MarkdownFileChunker(DefaultFileChunker):
         filtered = dumped if not allow_keys else {k: dumped.get(k) for k in allow_keys if k in dumped}
         return {key: value for key, value in filtered.items() if value not in (None, "")}
 
-    def _build_tree(self, doc: Any, renderer, line_offset: int = 0) -> MdNode:
-        """Heading-level stack folds mistletoe's flat children into nested
-        sections; non-headings attach as ``body`` to the current section
-        (or root before the first heading)."""
+    @staticmethod
+    def _sections(document, renderer) -> list[Section]:
+        from mistletoe.block_token import Heading, SetextHeading
+
+        sections = [Section()]
+        headings: list[tuple[int, str]] = []
+        for block in document.children or []:
+            if isinstance(block, (Heading, SetextHeading)) and block.level <= 3:
+                while headings and headings[-1][0] >= block.level:
+                    headings.pop()
+                title = renderer.render(block).split("\n", 1)[0]
+                if isinstance(block, Heading):
+                    title = re.sub(r"\s+#+\s*$", "", title.lstrip().lstrip("#")).strip()
+                headings.append((block.level, title))
+                heading_path = tuple(heading for _, heading in headings)
+                if block.level == 1 and len(sections) == 1 and not sections[0].blocks:
+                    sections[0] = Section(heading_path, heading_line=block.line_number)
+                else:
+                    sections.append(Section(heading_path, heading_line=block.line_number))
+            else:
+                sections[-1].blocks.append(block)
+        return sections
+
+    @staticmethod
+    def _atomic_ranges(block, renderer, end_line: int):
+        """Find code/table spans including ones nested in lists and blockquotes."""
+        from mistletoe.block_token import BlockCode, CodeFence, Table
+
+        # 待替换规则：过渡期表格与代码块整块不切。改成 600 字软上限后需全量重切索引。
+        if isinstance(block, (BlockCode, CodeFence, Table)):
+            start = block.line_number
+            rendered_lines = renderer.render(block).rstrip("\n").count("\n") + 1
+            yield start, min(start + rendered_lines - 1, end_line)
+            return
+        for child in getattr(block, "children", None) or ():
+            yield from MarkdownFileChunker._atomic_ranges(child, renderer, end_line)
+
+    @staticmethod
+    def _line_parts(line: str, cap: int):
+        """Prefer sentence ends and use a hard character cut for long sentences."""
+        start = 0
+        while len(line) - start > cap:
+            cut = start + cap
+            ends = list(_SENTENCE_END.finditer(line, start, cut))
+            if ends:
+                cut = ends[-1].end()
+            yield line[start:cut]
+            start = cut
+        yield line[start:]
+
+    def _chunk_sections(self, content, document, renderer, path, line_offset) -> list[FileChunk]:
+        from mistletoe.block_token import List, Table
         from mistletoe.markdown_renderer import BlankLine
-        from mistletoe.block_token import (
-            Heading,
-            SetextHeading,
-        )
 
-        root = MdNode(kind="root", start_line=line_offset + 1, end_line=line_offset + 1)
-        stack: list[MdNode] = [root]
-        for child in doc.children or []:
-            if isinstance(child, BlankLine):
-                continue
-            raw_line = getattr(child, "line_number", None)
-            line = raw_line + line_offset if raw_line is not None else stack[-1].start_line
-            if isinstance(child, (Heading, SetextHeading)):
-                level = max(1, getattr(child, "level", 1))
-                while len(stack) > 1 and stack[-1].level >= level:
-                    stack.pop()
-                sec = MdNode(
-                    kind="section",
-                    heading=_heading_text(child, renderer),
-                    level=level,
-                    start_line=line,
-                )
-                stack[-1].children.append(sec)
-                stack.append(sec)
-                continue
-            rendered = renderer.render(child).rstrip("\n")
-            if not rendered:
-                continue
-            stack[-1].children.append(
-                MdNode(
-                    kind="body",
-                    block=child,
-                    text=rendered,
-                    start_line=line,
-                    end_line=line + rendered.count("\n"),
-                ),
-            )
-        _finalize(root)
-        return root
-
-    # -- Recursive subtree chunking --------------------------------------
-
-    def _chunk_node(
-        self,
-        node: MdNode,
-        ancestors: tuple[str, ...],
-        path: str,
-        renderer,
-    ) -> list[FileChunk]:
-        """Greedily assemble child subtrees, recursing only on oversized ones.
-
-        A fitting subtree is returned immediately. For an oversized container,
-        fitting children are appended directly to a local ``FileChunk`` cache;
-        only an oversized child calls ``_chunk_node`` recursively. A full cache
-        is finalized before assembly continues in document order.
-        """
-        prefix = _toc_join(*ancestors)
-        heading = ""
-        subtree_text = node.text
-        if node.kind == "section":
-            heading = f"{'#' * node.level} {node.heading or ''}"
-            subtree_text = _toc_join(heading, node.text)
-
-        if subtree_text and self._byte_len(self._compose_text(prefix, subtree_text)) <= self.chunk_byte_size:
-            return [
-                self._make_chunk(
-                    prefix,
-                    subtree_text,
-                    node.start_line,
-                    node.end_line,
-                    path,
-                ),
-            ]
-
-        if node.kind == "body":
-            return self._split_leaf(node, prefix, path, renderer)
-
-        child_ancestors = ancestors
-        if node.kind == "section":
-            child_ancestors = (*ancestors, heading)
-
+        lines = content.split("\n")
         chunks: list[FileChunk] = []
-        cache: FileChunk | None = None
-        child_prefix = _toc_join(*child_ancestors)
-
-        def flush_cache() -> None:
-            nonlocal cache
-            if cache is None:
-                return
-            chunks.append(cache.set_hash_id())
-            cache = None
-
-        def append_to_cache(text: str, start_line: int, end_line: int, new_prefix: str) -> None:
-            nonlocal cache
-            if not text:
-                return
-            if cache is not None:
-                candidate = _toc_join(cache.text, text)
-                candidate_size = self._byte_len(candidate)
-                if candidate_size <= self.chunk_byte_size:
-                    cache.text = candidate
-                    cache.end_line = end_line
-                    if candidate_size == self.chunk_byte_size:
-                        flush_cache()
-                    return
-                flush_cache()
-
-            cache_text = self._compose_text(new_prefix, text)
-            cache = FileChunk(
-                path=path,
-                start_line=start_line,
-                end_line=end_line,
-                text=cache_text,
-            )
-            if self._byte_len(cache_text) >= self.chunk_byte_size:
-                flush_cache()
-
-        if heading:
-            append_to_cache(heading, node.start_line, node.start_line, prefix)
-
-        for child in node.children:
-            child_heading = f"{'#' * child.level} {child.heading or ''}" if child.kind == "section" else ""
-            child_text = _toc_join(child_heading, child.text) if child_heading else child.text
-            if self._byte_len(child_text) <= self.chunk_byte_size:
-                append_to_cache(child_text, child.start_line, child.end_line, child_prefix)
+        sections = self._sections(document, renderer)
+        cap = self.chunk_char_size
+        for index, section in enumerate(sections):
+            blocks = [block for block in section.blocks if not isinstance(block, BlankLine)]
+            if not blocks:
                 continue
+            end_line = sections[index + 1].heading_line - 1 if index + 1 < len(sections) else len(lines)
+            first_line = blocks[0].line_number
+            while end_line >= first_line and not lines[end_line - 1].strip():
+                end_line -= 1
+            is_list_section = bool(section.headings and _LIST_HEADING.search(section.headings[-1]))
+            is_list_section |= 2 * sum(isinstance(block, (List, Table)) for block in blocks) >= len(blocks)
+            metadata = {
+                "section_idx": index,
+                "section_path": list(section.headings),
+                "is_list_section": is_list_section,
+            }
+            atomic = dict(
+                pair
+                for block in blocks
+                for pair in self._atomic_ranges(block, renderer, end_line)
+            )
+            breadcrumb = " / ".join(section.headings) if self.embed_toc else ""
+            current = ""
+            start = end = first_line
 
-            flush_cache()
-            chunks.extend(self._chunk_node(child, child_ancestors, path, renderer))
+            def flush():
+                nonlocal current
+                text = current.rstrip("\n")
+                if text.strip():
+                    # Add the section breadcrumb only if it fits in the remaining budget.
+                    if breadcrumb and len(breadcrumb) + 2 + len(text) <= cap:
+                        text = f"{breadcrumb}\n\n{text}"
+                    chunks.append(FileChunk(
+                        path=path,
+                        start_line=start + line_offset,
+                        end_line=end + line_offset,
+                        text=text,
+                        metadata={**metadata, "is_oversized": len(text) > _LONG_CHUNK_THRESHOLD},
+                    ))
+                current = ""
 
-        flush_cache()
+            line_number = first_line
+            while line_number <= end_line:
+                last_line = atomic.get(line_number, line_number)
+                text = "\n".join(lines[line_number - 1 : last_line])
+                if line_number in atomic:
+                    parts = (text,)
+                else:
+                    parts = self._line_parts(text, cap)
+                for part in parts:
+                    if not part.strip():
+                        continue
+                    gap = "\n" * (line_number - end) if current else ""
+                    if current and (not gap or len(current) + len(gap) + len(part) > cap):
+                        flush()
+                        gap = ""
+                    if not current:
+                        start = line_number
+                    current += gap + part
+                    end = last_line
+                line_number = last_line + 1
+            flush()
         return chunks
-
-    # -- Leaf splitters: build (text, start, end) units, hand off to packer
-
-    def _split_leaf(
-        self,
-        body: MdNode,
-        breadcrumb: str,
-        path: str,
-        renderer,
-    ) -> list[FileChunk]:
-        from mistletoe.block_token import (
-            CodeFence,
-            List,
-            Table,
-        )
-
-        block = body.block
-        if isinstance(block, Table):
-            return self._split_table(body, breadcrumb, path)
-        if isinstance(block, CodeFence):
-            return self._split_code(body, breadcrumb, path)
-        if isinstance(block, List):
-            return self._split_list(body, breadcrumb, path, renderer)
-        return self._split_lines(body, breadcrumb, path)
-
-    def _split_table(
-        self,
-        body: MdNode,
-        breadcrumb: str,
-        path: str,
-    ) -> list[FileChunk]:
-        """Repeat header + separator on every chunk."""
-        from mistletoe.block_token import TableRow
-
-        lines = body.text.split("\n")
-        header, data = "\n".join(lines[:2]), lines[2:]
-        rows = [r for r in (body.block.children or []) if isinstance(r, TableRow)]
-        line_offset = body.start_line - (getattr(body.block, "line_number", None) or body.start_line)
-        base = body.start_line + 2
-
-        def line_of(i: int) -> int:
-            return rows[i].line_number + line_offset if i < len(rows) and rows[i].line_number else base + i
-
-        units = [(text, line_of(i), line_of(i)) for i, text in enumerate(data)]
-        return self._emit_packed(
-            units,
-            breadcrumb,
-            path,
-            joiner="\n",
-            wrap=f"{header}\n{{inner}}",
-        )
-
-    def _split_code(
-        self,
-        body: MdNode,
-        breadcrumb: str,
-        path: str,
-    ) -> list[FileChunk]:
-        """Repeat fence opener + closer on every chunk."""
-        code = body.block
-        indent = " " * (code.indentation or 0)
-        fence = f"{indent}{code.delimiter}"
-        opener = f"{fence}{code.info_string or ''}"
-        raw = (code.children[0].content if code.children else "").rstrip("\n")
-        if not raw:
-            return []
-        start = body.start_line + 1
-        units = [(indent + ln, start + i, start + i) for i, ln in enumerate(raw.split("\n"))]
-        return self._emit_packed(
-            units,
-            breadcrumb,
-            path,
-            joiner="\n",
-            wrap=f"{opener}\n{{inner}}\n{fence}",
-            allow_empty=True,
-        )
-
-    def _split_list(
-        self,
-        body: MdNode,
-        breadcrumb: str,
-        path: str,
-        renderer,
-    ) -> list[FileChunk]:
-        """Pack list items; oversized items emit alone (overflow accepted)."""
-        from mistletoe.block_token import ListItem
-
-        items = [c for c in (body.block.children or []) if isinstance(c, ListItem)]
-        if not items:
-            return self._split_lines(body, breadcrumb, path)
-        units: list[tuple[str, int, int]] = []
-        line_offset = body.start_line - (getattr(body.block, "line_number", None) or body.start_line)
-        for it in items:
-            text = renderer.render(it).rstrip("\n")
-            if not text:
-                continue
-            line = it.line_number + line_offset if it.line_number else body.start_line
-            units.append((text, line, line + text.count("\n")))
-        return self._emit_packed(
-            units,
-            breadcrumb,
-            path,
-            joiner="\n",
-            wrap="{inner}",
-        )
-
-    def _split_lines(
-        self,
-        body: MdNode,
-        breadcrumb: str,
-        path: str,
-    ) -> list[FileChunk]:
-        """Last-resort line-greedy split for paragraphs / quotes / html."""
-        start = body.start_line
-        units = [(line, start + i, start + i) for i, line in enumerate(body.text.split("\n"))]
-        return self._emit_packed(
-            units,
-            breadcrumb,
-            path,
-            joiner="\n",
-            wrap="{inner}",
-        )
-
-    def _emit_packed(
-        self,
-        units: list[tuple[str, int, int]],
-        breadcrumb: str,
-        path: str,
-        joiner: str,
-        wrap: str,
-        allow_empty: bool = False,
-    ) -> list[FileChunk]:
-        """Greedy-pack units into ``wrap`` envelopes; emit each piece.
-
-        Envelope (table header, code fence), breadcrumb, separators and the
-        largest possible ``[Part X/N]`` marker all count against
-        ``chunk_byte_size``. Oversized atomic units overflow rather than
-        truncate. Multi-piece outputs get part markers; single pieces don't.
-        """
-        envelope = self._byte_len(wrap.replace("{inner}", ""))
-        breadcrumb_overhead = self._breadcrumb_overhead(breadcrumb)
-        part_marker = len(units) > 1
-        marker_overhead = self._byte_len(f"[Part {len(units)}/{len(units)}]\n\n") if part_marker else 0
-        budget = self.chunk_byte_size - envelope - breadcrumb_overhead - marker_overhead
-        sep_len = self._byte_len(joiner)
-
-        parts: list[tuple[str, int, int]] = []
-        bucket: list[tuple[str, int, int]] = []
-        bucket_bytes = 0
-
-        def flush() -> None:
-            nonlocal bucket, bucket_bytes
-            if not bucket:
-                return
-            inner = joiner.join(t for t, _, _ in bucket)
-            parts.append((inner, bucket[0][1], bucket[-1][2]))
-            bucket = []
-            bucket_bytes = 0
-
-        for text, s, e in units:
-            if not text and not allow_empty:
-                continue
-            sep = sep_len if bucket else 0
-            text_size = self._byte_len(text)
-            if bucket_bytes + sep + text_size > budget:
-                flush()
-                sep = 0
-            bucket.append((text, s, e))
-            bucket_bytes += sep + text_size
-        flush()
-
-        total = len(parts)
-        return [
-            self._make_chunk(
-                breadcrumb,
-                (
-                    f"[Part {idx}/{total}]\n\n{wrap.replace('{inner}', inner)}"
-                    if total > 1
-                    else wrap.replace("{inner}", inner)
-                ),
-                s,
-                e,
-                path,
-            )
-            for idx, (inner, s, e) in enumerate(parts, 1)
-        ]
-
-    # -- Emit -------------------------------------------------------------
-
-    def _make_chunk(
-        self,
-        breadcrumb: str,
-        content: str,
-        start_line: int,
-        end_line: int,
-        path: str,
-    ) -> FileChunk:
-        """Build one chunk with an optional ancestor-heading breadcrumb."""
-        text = self._compose_text(breadcrumb, content)
-        return FileChunk(
-            path=path,
-            start_line=start_line,
-            end_line=end_line,
-            text=text,
-        ).set_hash_id()
-
-    def _breadcrumb_overhead(self, breadcrumb: str) -> int:
-        """Return the breadcrumb and separator cost before one content string."""
-        if not self.embed_toc or not breadcrumb:
-            return 0
-        return self._byte_len(_toc_join(breadcrumb, "x")) - 1
-
-    def _compose_text(self, breadcrumb: str, content: str) -> str:
-        """Compose a chunk and trim breadcrumbs when they consume its budget."""
-        if not self.embed_toc or not breadcrumb:
-            return content
-        full = _toc_join(breadcrumb, content)
-        if self._byte_len(full) <= self.chunk_byte_size:
-            return full
-
-        available = self.chunk_byte_size - self._byte_len(content) - 2
-        if available <= 0:
-            return content
-
-        breadcrumb_parts = breadcrumb.split("\n\n")
-        for start in range(len(breadcrumb_parts)):
-            retained = "\n\n".join(breadcrumb_parts[start:])
-            candidate = _toc_join(retained, content)
-            if self._byte_len(candidate) <= self.chunk_byte_size:
-                return candidate
-        return content
-
-    def _byte_len(self, text: str) -> int:
-        """Return encoded size used by the shared byte chunking contract."""
-        return len(text.encode(self.encoding))

@@ -85,6 +85,7 @@ class WriteStep(_FileIOStep):
             encoding = await detect_file_encoding(target) if existed else "utf-8"
             try:
                 await write_file_safe(target, body, encoding=encoding)
+                await self._index_file_changes([target])
             except Exception as e:  # pylint: disable=broad-except
                 self._fail(f"write failed: {e}", path=str(target))
                 return None

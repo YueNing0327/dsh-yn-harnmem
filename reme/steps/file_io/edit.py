@@ -148,6 +148,7 @@ class EditStep(_FileIOStep):
             # so edits don't silently re-encode non-UTF-8 files (e.g. GBK CSV) to UTF-8.
             try:
                 await write_file_safe(target, new_text, encoding=encoding)
+                await self._index_file_changes([target])
             except Exception as e:  # pylint: disable=broad-except
                 self._fail(f"write failed: {e}", path=str(target))
                 return None

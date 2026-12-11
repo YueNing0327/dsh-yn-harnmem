@@ -154,6 +154,7 @@ class JsonFileChunker(BaseFileChunker):
                     ).set_hash_id()
                     for x in chunked_lines
                 ]
+                FileChunk.assign_content_ids(chunks)
                 return (
                     FileNode(path=rel_path, st_mtime=stat.st_mtime, chunk_ids=[c.id for c in chunks]),
                     chunks,
@@ -180,6 +181,7 @@ class JsonFileChunker(BaseFileChunker):
                 ).set_hash_id(),
             )
 
+        FileChunk.assign_content_ids(file_chunks)
         node = FileNode(
             path=rel_path,
             st_mtime=stat.st_mtime,

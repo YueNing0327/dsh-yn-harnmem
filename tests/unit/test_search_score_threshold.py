@@ -1,4 +1,4 @@
-"""Score-scale diagnostics preserve existing search threshold behavior."""
+"""Search thresholds operate on fused z-scores or native single-branch scores."""
 
 import asyncio
 from unittest.mock import AsyncMock, Mock
@@ -12,22 +12,22 @@ from reme.steps.index import SearchStep
 
 
 @pytest.mark.parametrize(
-    "mode,weight,min_score,expected_ids,warn",
+    "mode,weight,min_score,expected_ids,expected_score",
     [
-        ("hybrid", 0.7, 0.05, [], True),
-        ("hybrid", 0.2, 0.05, [], True),
-        ("hybrid", 0.7, 1 / 61, ["match"], False),
-        ("hybrid", 0.7, 0.01, ["match"], False),
-        ("hybrid", 0.7, 0, ["match"], False),
-        ("vector", 0.7, 0.05, ["match"], False),
-        ("keyword", 0.7, 1, ["match"], False),
-        ("vector", 1, 0.05, ["match"], False),
-        ("keyword", 0, 1, ["match"], False),
-        ("empty", 0.7, 0.05, [], False),
+        ("hybrid_singleton", 0.7, 0.05, [], None),
+        ("hybrid_singleton", 0.2, 0.05, [], None),
+        ("hybrid_pair", 0.7, 1.0, ["match"], 1.0),
+        ("hybrid_pair", 0.7, 0.01, ["match"], 1.0),
+        ("hybrid_singleton", 0.7, 0, ["match"], 0.0),
+        ("vector", 0.7, 0.05, ["match"], 0.9),
+        ("keyword", 0.7, 1, ["match"], 8.0),
+        ("vector", 1, 0.05, ["match"], 0.9),
+        ("keyword", 0, 1, ["match"], 8.0),
+        ("empty", 0.7, 0.05, [], None),
     ],
 )
-def test_search_score_threshold_warning(mode, weight, min_score, expected_ids, warn):
-    """Warn only above the hybrid bound, preserving native scores and exact-bound hits."""
+def test_search_score_threshold(mode, weight, min_score, expected_ids, expected_score):
+    """Filter by the active score scale, including hits equal to a positive threshold."""
     vector = FileChunk(
         id="match",
         path="daily/match.md",
@@ -37,9 +37,19 @@ def test_search_score_threshold_warning(mode, weight, min_score, expected_ids, w
         scores={"vector": 0.9, "score": 0.9},
     )
     keyword = vector.model_copy(update={"scores": {"keyword": 8.0, "score": 8.0}})
+    if mode == "hybrid_pair":
+        # Across two fully scored IDs, the high and low scores standardize to +1 and -1 in both branches.
+        other = vector.model_copy(
+            update={"id": "other", "path": "daily/other.md", "scores": {"vector": 0.1, "score": 0.1}},
+        )
+        other_keyword = other.model_copy(update={"scores": {"keyword": 4.0, "score": 4.0}})
+        vector_hits, keyword_hits = [vector, other], [keyword, other_keyword]
+    else:
+        vector_hits = [vector] if mode in {"hybrid_singleton", "vector"} else []
+        keyword_hits = [keyword] if mode in {"hybrid_singleton", "keyword"} else []
     store = Mock(spec=BaseFileStore)
-    store.vector_search = AsyncMock(return_value=[vector] if mode in {"hybrid", "vector"} else [])
-    store.keyword_search = AsyncMock(return_value=[keyword] if mode in {"hybrid", "keyword"} else [])
+    store.vector_search = AsyncMock(return_value=vector_hits)
+    store.keyword_search = AsyncMock(return_value=keyword_hits)
     step = SearchStep(file_store=store, vector_weight=weight, expand_links=False)
     step.logger = Mock()
 
@@ -47,12 +57,10 @@ def test_search_score_threshold_warning(mode, weight, min_score, expected_ids, w
 
     assert response.success
     assert [result["id"] for result in response.metadata["results"]] == expected_ids
-    assert step.logger.warning.call_count == int(warn)
-    if warn:
-        message = step.logger.warning.call_args.args[0]
-        assert "min_score=0.05 exceeds the hybrid RRF maximum" in message
-        assert "all hybrid results will be filtered out" in message
-        assert "min_score=0" in message
-    elif expected_ids:
-        expected_score = {"hybrid": 1 / 61, "vector": 0.9, "keyword": 8.0}[mode]
-        assert response.metadata["results"][0]["scores"]["score"] == pytest.approx(expected_score)
+    assert step.logger.warning.call_count == 0
+    if expected_score is None:
+        assert response.metadata["empty_result"]["reason"] == "no_results"
+        assert response.answer == ""
+        assert response.metadata["assembly"] == {"tokens": 0, "sections": []}
+    else:
+        assert response.metadata["results"][0]["scores"]["score"] == expected_score

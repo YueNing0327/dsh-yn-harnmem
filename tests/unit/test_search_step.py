@@ -4,6 +4,7 @@
 
 import asyncio
 import importlib.util
+from math import sqrt
 from pathlib import Path
 
 import pytest
@@ -169,10 +170,17 @@ def _chunk(
     )
 
 
-@pytest.mark.parametrize("step_cls", _HYBRID_SEARCH_STEPS)
+@pytest.mark.parametrize(
+    "step_cls,expected_candidates,expected_scores",
+    [
+        # With two distinct scores over a three-ID union, observed z-scores are ±sqrt(3/2).
+        pytest.param(SearchStep, 30, [0.4 * sqrt(1.5), 0.3 * sqrt(1.5), -0.7 * sqrt(1.5)], id="core"),
+        pytest.param(SearchV2Step, 6, [0.5 / 61 + 0.5 / 62, 0.5 / 61, 0.5 / 62], id="beam"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_search_rrf_merges_vector_and_keyword_by_chunk_id(step_cls):
-    """Hybrid search fuses same-id hits once and keeps per-branch scores in metadata."""
+async def test_search_fuses_vector_and_keyword_by_chunk_id(step_cls, expected_candidates, expected_scores):
+    """Keep one hit per chunk ID, its native scores, and each step's fused score scale."""
 
     shared_v = _chunk("shared", "daily/a.md", "shared vector text", "vector", 0.92, line=3)
     vector_only = _chunk("vector-only", "daily/b.md", "vector text", "vector", 0.71)
@@ -193,12 +201,12 @@ async def test_search_rrf_merges_vector_and_keyword_by_chunk_id(step_cls):
     shared = resp.metadata["results"][0]
     assert shared["scores"]["vector"] == 0.92
     assert shared["scores"]["keyword"] == 7.0
-    assert shared["scores"]["score"] > resp.metadata["results"][1]["scores"]["score"]
+    assert [r["scores"]["score"] for r in resp.metadata["results"]] == pytest.approx(expected_scores, rel=1e-12)
     assert "daily/a.md:3-3" in resp.answer
     assert "vector=0.9200" in resp.answer
     assert "keyword=7.0000" in resp.answer
     assert {call[0] for call in store.calls} == {"vector", "keyword"}
-    assert all(call[2] == 6 for call in store.calls)
+    assert all(call[2] == expected_candidates for call in store.calls)
     assert all(call[3] == {"path_prefix": "daily/"} for call in store.calls)
 
 

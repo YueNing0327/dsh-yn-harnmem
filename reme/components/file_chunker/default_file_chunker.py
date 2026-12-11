@@ -152,4 +152,5 @@ class DefaultFileChunker(BaseFileChunker):
                 next_start = end
             start = next_start
 
+        FileChunk.assign_content_ids(chunks)
         return chunks

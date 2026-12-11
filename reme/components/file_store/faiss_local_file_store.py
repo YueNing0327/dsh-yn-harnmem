@@ -408,7 +408,8 @@ class FaissLocalFileStore(LocalFileStore):
         if not (self.faiss_path.exists() and self.faiss_idmap_path.exists()):
             return False
         try:
-            index = self._faiss.read_index(str(self.faiss_path))
+            with self.faiss_path.open("rb") as source:
+                index = self._faiss.read_index(self._faiss.PyCallbackIOReader(source.read))
             # Reject legacy / incompatible index types (e.g. a pre-HNSW IndexFlatIP
             # sidecar) up front: they load fine and pass the dim/id_map checks but
             # lack the ``.hnsw`` attribute, so _set_ef_search would raise
@@ -508,7 +509,9 @@ class FaissLocalFileStore(LocalFileStore):
             },
         )
         try:
-            self._faiss.write_index(self._faiss_index, str(tmp_index))
+            # Use Python filesystem paths: native fopen cannot open all Unicode paths on Windows.
+            with tmp_index.open("wb") as target:
+                self._faiss.write_index(self._faiss_index, self._faiss.PyCallbackIOWriter(target.write))
             async with aiofiles.open(tmp_idmap, "w", encoding=self.encoding) as f:
                 await f.write(payload)
 
@@ -626,7 +629,9 @@ class FaissLocalFileStore(LocalFileStore):
 
     # -- search -----------------------------------------------------------
 
+    @BaseFileStore.serialized
     async def vector_search(self, query: str, limit: int, search_filter: dict) -> list[FileChunk]:
+        self._require_readable_index()
         index_empty = self._faiss_index is None or self._faiss_index.ntotal == 0
         embedding_unavailable = self.embedding_store is None or self._embedding_rebuild_pending
         if embedding_unavailable or not query or limit <= 0 or (index_empty and self.embedding_store.is_healthy):

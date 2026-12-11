@@ -174,7 +174,7 @@ async def test_parse_frontmatter_only():
 
 @pytest.mark.parametrize("max_ast_sections", [0, None])
 def test_markdown_source_lines_and_metadata_remain_separate(tmp_path, max_ast_sections):
-    """AST and inherited byte fallback retain Markdown-specific semantics."""
+    """Source coordinates cover body lines and frontmatter augments section metadata."""
     path = tmp_path / "note.md"
     source = b"---\nname: t\n---\n# H\nline 1\n[[target.md]]\n"
     path.write_bytes(source)
@@ -183,9 +183,21 @@ def test_markdown_source_lines_and_metadata_remain_separate(tmp_path, max_ast_se
     node, chunks = asyncio.run(chunker.chunk(path))
 
     assert len(chunks) == 1
-    assert (chunks[0].start_line, chunks[0].end_line) == (4, 6)
+    if max_ast_sections == 0:
+        assert (chunks[0].start_line, chunks[0].end_line) == (4, 6)
+        assert chunks[0].text == "# H\nline 1\n[[target.md]]\n"
+        assert chunks[0].metadata == {"name": "t"}
+    else:
+        assert (chunks[0].start_line, chunks[0].end_line) == (5, 6)
+        assert chunks[0].text == "H\n\nline 1\n[[target.md]]"
+        assert chunks[0].metadata == {
+            "name": "t",
+            "section_idx": 0,
+            "section_path": ["H"],
+            "is_list_section": False,
+            "is_oversized": False,
+        }
     assert "name: t" not in chunks[0].text
-    assert chunks[0].metadata == {"name": "t"}
     assert node.front_matter.name == "t"
     assert [link.target_path for link in node.links] == ["target.md"]
     assert node.chunk_ids == [chunks[0].id]
@@ -194,7 +206,14 @@ def test_markdown_source_lines_and_metadata_remain_separate(tmp_path, max_ast_se
 
 @pytest.mark.asyncio
 async def test_parse_frontmatter_metadata_is_opt_in():
-    """Chunk metadata preserves the old empty default unless explicitly enabled."""
+    """Section metadata is always present. Frontmatter metadata is opt-in."""
+
+    section_metadata = {
+        "section_idx": 0,
+        "section_path": [],
+        "is_list_section": False,
+        "is_oversized": False,
+    }
 
     with tempfile.TemporaryDirectory() as tmp, temp_chdir(tmp):
         body = (
@@ -206,17 +225,18 @@ async def test_parse_frontmatter_metadata_is_opt_in():
             "Jon said he lost his job today.\n"
         )
         path = _write_md(tmp, "daily/2023-01-19/locomo-event.md", body)
-        chunker = MarkdownFileChunker(chunk_byte_size=500)
+        chunker = MarkdownFileChunker(chunk_char_size=250)
         _, chunks = await chunker.chunk(path)
 
         assert len(chunks) == 1
-        assert chunks[0].metadata == {}
+        assert chunks[0].metadata == section_metadata
 
-        chunker = MarkdownFileChunker(chunk_byte_size=500, include_frontmatter_in_metadata=True)
+        chunker = MarkdownFileChunker(chunk_char_size=250, include_frontmatter_in_metadata=True)
         _, chunks = await chunker.chunk(path)
 
         assert len(chunks) == 1
         assert chunks[0].metadata == {
+            **section_metadata,
             "name": "locomo-event",
             "description": "Jon lost his job",
             "conversation_date": "2023-01-19",
@@ -226,6 +246,13 @@ async def test_parse_frontmatter_metadata_is_opt_in():
 @pytest.mark.asyncio
 async def test_parse_frontmatter_metadata_keys_allowlist():
     """``include_frontmatter_keys_in_metadata`` restricts copied keys to an allow-list."""
+
+    section_metadata = {
+        "section_idx": 0,
+        "section_path": [],
+        "is_list_section": False,
+        "is_oversized": False,
+    }
 
     with tempfile.TemporaryDirectory() as tmp, temp_chdir(tmp):
         body = (
@@ -240,31 +267,32 @@ async def test_parse_frontmatter_metadata_keys_allowlist():
 
         # Allow-list restricted to a single key.
         chunker = MarkdownFileChunker(
-            chunk_byte_size=500,
+            chunk_char_size=250,
             include_frontmatter_in_metadata=True,
             include_frontmatter_keys_in_metadata=["conversation_date"],
         )
         _, chunks = await chunker.chunk(path)
         assert len(chunks) == 1
-        assert chunks[0].metadata == {"conversation_date": "2023-01-19"}
+        assert chunks[0].metadata == {**section_metadata, "conversation_date": "2023-01-19"}
 
         # Allow-list with a key not present in frontmatter is a no-op for that key.
         chunker = MarkdownFileChunker(
-            chunk_byte_size=500,
+            chunk_char_size=250,
             include_frontmatter_in_metadata=True,
             include_frontmatter_keys_in_metadata=["conversation_date", "absent"],
         )
         _, chunks = await chunker.chunk(path)
-        assert chunks[0].metadata == {"conversation_date": "2023-01-19"}
+        assert chunks[0].metadata == {**section_metadata, "conversation_date": "2023-01-19"}
 
         # Empty allow-list (not None) keeps the legacy "all non-empty keys" behavior.
         chunker = MarkdownFileChunker(
-            chunk_byte_size=500,
+            chunk_char_size=250,
             include_frontmatter_in_metadata=True,
             include_frontmatter_keys_in_metadata=[],
         )
         _, chunks = await chunker.chunk(path)
         assert chunks[0].metadata == {
+            **section_metadata,
             "name": "locomo-event",
             "description": "Jon lost his job",
             "conversation_date": "2023-01-19",
@@ -272,12 +300,12 @@ async def test_parse_frontmatter_metadata_keys_allowlist():
 
         # Allow-list is ignored when the master toggle is off (back-compat default).
         chunker = MarkdownFileChunker(
-            chunk_byte_size=500,
+            chunk_char_size=250,
             include_frontmatter_in_metadata=False,
             include_frontmatter_keys_in_metadata=["conversation_date"],
         )
         _, chunks = await chunker.chunk(path)
-        assert chunks[0].metadata == {}
+        assert chunks[0].metadata == section_metadata
 
 
 @pytest.mark.asyncio
@@ -295,71 +323,62 @@ async def test_parse_small_body_one_chunk():
 
 
 @pytest.mark.asyncio
-async def test_parse_small_children_are_cached_without_recursive_calls():
-    """An oversized parent greedily caches fitting children without recursing into them."""
+async def test_parse_small_sections_keep_separate_body_chunks():
+    """Small bodies stay paired with their own heading metadata."""
 
     with tempfile.TemporaryDirectory() as tmp, temp_chdir(tmp):
         sections = "\n\n".join(f"# Section-{i}\n\n{'x' * 30}" for i in range(6))
         path = _write_md(tmp, "small-children.md", sections)
-        chunker = MarkdownFileChunker(chunk_byte_size=100, embed_toc=False)
-        with patch.object(
-            chunker,
-            "_chunk_node",
-            wraps=chunker._chunk_node,
-        ) as chunk_node:
-            _, chunks = await chunker.chunk(path)
-
-        assert chunk_node.call_count == 1
-        assert 1 < len(chunks) < 6
-        assert all(len(chunk.text.encode("utf-8")) <= chunker.chunk_byte_size for chunk in chunks)
-
-
-@pytest.mark.asyncio
-async def test_parse_child_cache_flushes_at_exact_limit():
-    """A cache reaching ``chunk_byte_size`` is finalized before the next child."""
-
-    with tempfile.TemporaryDirectory() as tmp, temp_chdir(tmp):
-        path = _write_md(tmp, "exact-cache.md", f"# A\n\n{'x' * 95}\n\n# B\n\ny")
-        chunker = MarkdownFileChunker(chunk_byte_size=100)
+        chunker = MarkdownFileChunker(embed_toc=False)
         _, chunks = await chunker.chunk(path)
 
-        assert len(chunks) == 2
-        assert len(chunks[0].text) == chunker.chunk_byte_size
-        assert chunks[0].text.startswith("# A")
-        assert chunks[1].text == "# B\n\ny"
-
+        assert [c.metadata["section_path"] for c in chunks] == [[f"Section-{i}"] for i in range(6)]
+        assert [c.text for c in chunks] == ["x" * 30] * 6
+        assert [(c.start_line, c.end_line) for c in chunks] == [(3 + 4 * i, 3 + 4 * i) for i in range(6)]
 
 @pytest.mark.asyncio
-async def test_parse_oversized_child_flushes_parent_cache():
-    """Recursive child chunks do not merge across the parent cache boundary."""
+async def test_parse_flushes_at_exact_character_limit():
+    """An exactly full body chunk is finalized before subsequent content."""
+
+    with tempfile.TemporaryDirectory() as tmp, temp_chdir(tmp):
+        path = _write_md(tmp, "exact-cache.md", f"# A\n\n{'x' * 100}\n\ny\n\n# B\n\nz")
+        chunker = MarkdownFileChunker(chunk_char_size=100)
+        _, chunks = await chunker.chunk(path)
+
+        assert [c.text for c in chunks] == ["x" * 100, "A\n\ny", "B\n\nz"]
+        assert len(chunks[0].text) == 100
+        assert [c.metadata["section_path"] for c in chunks] == [["A"], ["A"], ["B"]]
+
+@pytest.mark.asyncio
+async def test_parse_nested_section_boundaries_are_preserved():
+    """Each child heading gets a body chunk within its own section."""
 
     with tempfile.TemporaryDirectory() as tmp, temp_chdir(tmp):
         leaves = "\n\n".join(f"## L{i}\n\n{'x' * 10}" for i in range(6))
         body = f"# A\n\na\n\n# Large\n\n{leaves}\n\n# C\n\nc"
         path = _write_md(tmp, "recursive-boundary.md", body)
-        chunker = MarkdownFileChunker(chunk_byte_size=100, embed_toc=False)
-        _, chunks = await chunker.chunk(path)
+        _, chunks = await MarkdownFileChunker(embed_toc=False).chunk(path)
 
-        assert len(chunks) == 4
-        assert chunks[0].text == "# A\n\na"
-        assert chunks[-2].text == f"## L4\n\n{'x' * 10}\n\n## L5\n\n{'x' * 10}"
-        assert chunks[-1].text == "# C\n\nc"
-
+        assert [c.text for c in chunks] == ["a", *(["x" * 10] * 6), "c"]
+        assert [c.metadata["section_path"] for c in chunks] == [
+            ["A"], *(["Large", f"L{i}"] for i in range(6)), ["C"],
+        ]
+        assert [c.start_line for c in chunks] == [3, 9, 13, 17, 21, 25, 29, 33]
 
 @pytest.mark.asyncio
 async def test_parse_oversized_body_splits():
-    """A body exceeding chunk_byte_size triggers multiple chunks."""
+    """Each complete paragraph is indexed once within the character budget."""
 
     with tempfile.TemporaryDirectory() as tmp, temp_chdir(tmp):
-        paras = "\n\n".join(f"paragraph {i} with some content text here." for i in range(50))
-        body = "# H\n\n" + paras
-        path = _write_md(tmp, "big.md", body)
-        chunker = MarkdownFileChunker(chunk_byte_size=200)
+        paras = [f"paragraph {i} with some content text here." for i in range(50)]
+        path = _write_md(tmp, "big.md", "# H\n\n" + "\n\n".join(paras))
+        chunker = MarkdownFileChunker()
         node, chunks = await chunker.chunk(path)
-        assert len(chunks) > 1
-        assert all(len(chunk.text.encode("utf-8")) <= chunker.chunk_byte_size for chunk in chunks)
-        assert node.chunk_ids == [chunk.id for chunk in chunks]
 
+        assert [len(c.text) for c in chunks] == [250, 212, *([216] * 7), 173]
+        content = [p for c in chunks for p in c.text.removeprefix("H\n\n").split("\n\n")]
+        assert content == paras
+        assert node.chunk_ids == [chunk.id for chunk in chunks]
 
 @pytest.mark.asyncio
 async def test_parse_links_literal_targets():
@@ -447,12 +466,15 @@ def test_parse_embed_toc_is_enabled_by_default():
     assert chunker.max_ast_sections == 100
 
 
-def test_count_sections_ignores_fenced_headings_and_supports_setext():
-    """The AST preflight counts real headings without parsing fenced examples."""
-    content = "# Real\n\n```markdown\n# Fake\nFake too\n---\n```\n\nSetext\n===\n"
-    assert MarkdownFileChunker._count_sections(content) == 2
-    assert MarkdownFileChunker._count_sections(content, stop_after=1) == 2
+def test_sections_ignore_fenced_headings_and_support_setext(tmp_path):
+    """Headings inside a fenced block do not create section boundaries."""
+    fence = "```markdown\n# Fake\nFake too\n---\n```"
+    path = tmp_path / "fenced.md"
+    path.write_text(f"# Real\n\n{fence}\n\nSetext\n===\n\nbody\n", encoding="utf-8")
+    _, chunks = asyncio.run(MarkdownFileChunker(embed_toc=False).chunk(path))
 
+    assert [c.metadata["section_path"] for c in chunks] == [["Real"], ["Setext"]]
+    assert [c.text for c in chunks] == [fence, "body"]
 
 @pytest.mark.asyncio
 async def test_parse_excessive_sections_uses_plain_text_without_ast():
@@ -501,70 +523,62 @@ async def test_parse_excessive_sections_uses_plain_text_without_ast():
 
 
 @pytest.mark.asyncio
-async def test_parse_section_limit_is_inclusive_for_ast():
-    """A document at the configured section limit still takes the AST path."""
+async def test_parse_sections_are_preserved_at_legacy_ast_limit():
+    """Both sections keep distinct chunks at the configured AST threshold."""
 
     with tempfile.TemporaryDirectory() as tmp, temp_chdir(tmp):
         path = _write_md(tmp, "at-limit.md", "# A\n\na\n\n# B\n\nb")
         chunker = MarkdownFileChunker(max_ast_sections=2)
-        with patch.object(chunker, "_build_tree", wraps=chunker._build_tree) as build_tree:
+        from mistletoe.block_token import Document
+
+        with patch("mistletoe.block_token.Document", wraps=Document) as build_document:
             _, chunks = await chunker.chunk(path)
 
-        assert build_tree.call_count == 1
-        assert len(chunks) == 1
-
+        build_document.assert_called_once()
+        assert [c.text for c in chunks] == ["A\n\na", "B\n\nb"]
+        assert [c.metadata["section_path"] for c in chunks] == [["A"], ["B"]]
+        assert [(c.start_line, c.end_line) for c in chunks] == [(3, 3), (7, 7)]
 
 @pytest.mark.asyncio
-async def test_parse_small_sections_are_merged_and_headings_preserved():
-    """Adjacent small sections share chunks without losing their headings."""
+async def test_parse_small_sections_keep_headings_in_metadata():
+    """Adjacent H2 sections keep their contents and heading paths separate."""
 
     with tempfile.TemporaryDirectory() as tmp, temp_chdir(tmp):
         sections = "\n\n".join(f"## Section-{i:03d}\n\nfact-{i:03d}" for i in range(40))
         path = _write_md(tmp, "sections.md", f"# Root\n\n{sections}")
-        chunker = MarkdownFileChunker(chunk_byte_size=200, embed_toc=False)
-        _, chunks = await chunker.chunk(path)
+        _, chunks = await MarkdownFileChunker(embed_toc=False).chunk(path)
 
-        assert 1 < len(chunks) < 40
-        for i in range(40):
-            heading = f"## Section-{i:03d}"
-            assert sum(chunk.text.count(heading) for chunk in chunks) == 1
-
+        assert [c.text for c in chunks] == [f"fact-{i:03d}" for i in range(40)]
+        assert [c.metadata["section_path"] for c in chunks] == [["Root", f"Section-{i:03d}"] for i in range(40)]
 
 @pytest.mark.asyncio
 async def test_parse_embed_toc_uses_breadcrumbs_without_sibling_duplication():
-    """TOC context repeats ancestors, not parallel section headings."""
+    """Each chunk repeats its parent and only its own heading."""
 
     with tempfile.TemporaryDirectory() as tmp, temp_chdir(tmp):
         sections = "\n\n".join(f"## Parallel-{i:03d}\n\nfact-{i:03d}" for i in range(40))
         path = _write_md(tmp, "breadcrumbs.md", f"# Root\n\n{sections}")
-        chunker = MarkdownFileChunker(chunk_byte_size=200, embed_toc=True)
-        _, chunks = await chunker.chunk(path)
+        _, chunks = await MarkdownFileChunker(embed_toc=True).chunk(path)
 
-        assert len(chunks) > 1
-        assert all("# Root" in chunk.text for chunk in chunks)
-        for i in range(40):
-            heading = f"## Parallel-{i:03d}"
-            assert sum(chunk.text.count(heading) for chunk in chunks) == 1
-
+        assert [c.text for c in chunks] == [f"Root / Parallel-{i:03d}\n\nfact-{i:03d}" for i in range(40)]
 
 @pytest.mark.asyncio
 async def test_parse_heading_heavy_output_grows_linearly():
-    """A thousand parallel sections remain a small, linear number of chunks."""
+    """One thousand sections produce one breadcrumb and body per section."""
 
     with tempfile.TemporaryDirectory() as tmp, temp_chdir(tmp):
         sections = "\n\n".join(f"## Observation-{i:04d}\n\nsynthetic fact" for i in range(1000))
         body = f"# Root\n\n{sections}"
         path = _write_md(tmp, "linear.md", body)
-        chunker = MarkdownFileChunker(chunk_byte_size=10000, embed_toc=True, max_ast_sections=None)
-        _, chunks = await chunker.chunk(path)
+        _, chunks = await MarkdownFileChunker(embed_toc=True, max_ast_sections=None).chunk(path)
 
-        assert len(chunks) < 10
-        assert sum(len(chunk.text) for chunk in chunks) < 2 * len(body)
-
+        assert [c.text for c in chunks] == [f"Root / Observation-{i:04d}\n\nsynthetic fact" for i in range(1000)]
+        assert sum(len(c.text) for c in chunks) == 1000 * 39
+        assert sum(len(c.text) for c in chunks) < 2 * len(body)
 
 @pytest.mark.asyncio
-async def test_parse_nested_sections_merge_within_recursive_context():
-    """Nested continuations retain their branch breadcrumb after recursive merging."""
+async def test_parse_nested_sections_keep_own_breadcrumbs():
+    """Nested chunks retain their own branch and leaf breadcrumb."""
 
     with tempfile.TemporaryDirectory() as tmp, temp_chdir(tmp):
         branches = []
@@ -573,36 +587,32 @@ async def test_parse_nested_sections_merge_within_recursive_context():
             branches.append(f"## {branch}\n\n{leaves}")
         branch_text = "\n\n".join(branches)
         path = _write_md(tmp, "nested.md", f"# Root\n\n{branch_text}")
-        chunker = MarkdownFileChunker(chunk_byte_size=150, embed_toc=True)
-        _, chunks = await chunker.chunk(path)
+        _, chunks = await MarkdownFileChunker(embed_toc=True).chunk(path)
 
-        assert len(chunks) == 5
-        assert all(len(chunk.text.encode("utf-8")) <= chunker.chunk_byte_size for chunk in chunks)
-        assert chunks[0].text == "# Root"
-        assert chunks[2].text.startswith("# Root\n\n## A\n\n### A2")
-        assert chunks[3].text.startswith("# Root\n\n## B\n\n### B0")
-        assert "## B" not in chunks[2].text
-
+        assert [c.text for c in chunks] == [
+            f"Root / {branch} / {branch}{i}\n\n{fact * 45}"
+            for branch, fact in (("A", "a"), ("B", "b"))
+            for i in range(4)
+        ]
+        assert [len(c.text) for c in chunks] == [60] * 8
 
 @pytest.mark.asyncio
-async def test_parse_breadcrumbs_and_part_markers_share_byte_budget():
-    """Breadcrumbs and part labels cannot push multi-byte chunks over budget."""
+async def test_parse_breadcrumbs_share_character_budget():
+    """Multibyte text and its breadcrumb share the character budget."""
 
     with tempfile.TemporaryDirectory() as tmp, temp_chdir(tmp):
-        content_lines = "\n".join(f"内容-{i}-" * 6 for i in range(4))
-        body = f"# {'根' * 15}\n\n## {'枝' * 15}\n\n### {'叶' * 15}\n\n{content_lines}"
+        content_lines = [f"内容-{i}-" * 6 for i in range(4)]
+        headings = ["根" * 15, "枝" * 15, "叶" * 15]
+        header = " / ".join(headings)
+        body = f"# {headings[0]}\n\n## {headings[1]}\n\n### {headings[2]}\n\n" + "\n".join(content_lines)
         path = _write_md(tmp, "breadcrumb-budget.md", body)
-        chunker = MarkdownFileChunker(
-            chunk_byte_size=100,
-            embed_toc=True,
-            max_ast_sections=None,
-        )
-        _, chunks = await chunker.chunk(path)
+        _, chunks = await MarkdownFileChunker(chunk_char_size=112, embed_toc=True).chunk(path)
 
-        assert len(chunks) > 1
-        assert any(chunk.text.startswith("[Part ") for chunk in chunks)
-        assert all(len(chunk.text.encode("utf-8")) <= chunker.chunk_byte_size for chunk in chunks)
-
+        assert [c.text for c in chunks] == [
+            "\n".join(content_lines[:3]), header + "\n\n" + content_lines[3],
+        ]
+        assert [len(c.text) for c in chunks] == [92, 83]
+        assert [c.metadata["section_path"] for c in chunks] == [headings, headings]
 
 @pytest.mark.asyncio
 async def test_parse_frontmatter_preserves_original_line_numbers():
@@ -614,24 +624,23 @@ async def test_parse_frontmatter_preserves_original_line_numbers():
         chunker = MarkdownFileChunker(chunk_byte_size=500)
         _, chunks = await chunker.chunk(path)
         assert len(chunks) == 1
-        assert chunks[0].start_line == 4
+        assert chunks[0].start_line == 5
         assert chunks[0].end_line == 6
+        assert chunks[0].text == "H\n\nline 1\nline 2"
 
 
 @pytest.mark.asyncio
-async def test_parse_frontmatter_offsets_split_table_rows():
-    """Split table row ranges include the YAML frontmatter line offset."""
+async def test_parse_frontmatter_offsets_atomic_table():
+    """A complete table keeps the original source range after frontmatter."""
 
     with tempfile.TemporaryDirectory() as tmp, temp_chdir(tmp):
         rows = "".join(f"| {i} | {i} |\n" for i in range(12))
-        body = "---\nname: t\n---\n| A | B |\n|---|---|\n" + rows
-        path = _write_md(tmp, "front-table.md", body)
-        chunker = MarkdownFileChunker(chunk_byte_size=100)
-        _, chunks = await chunker.chunk(path)
-        assert len(chunks) > 1
-        assert chunks[0].start_line == 6
-        assert chunks[0].end_line >= chunks[0].start_line
-
+        table = "| A | B |\n|---|---|\n" + rows
+        path = _write_md(tmp, "front-table.md", "---\nname: t\n---\n" + table)
+        _, chunks = await MarkdownFileChunker(chunk_char_size=100).chunk(path)
+        assert [c.text for c in chunks] == [table.rstrip("\n")]
+        assert [(c.start_line, c.end_line) for c in chunks] == [(4, 17)]
+        assert chunks[0].metadata["is_list_section"] is True
 
 @pytest.mark.asyncio
 async def test_parse_bad_frontmatter_does_not_abort_chunking():
@@ -644,8 +653,8 @@ async def test_parse_bad_frontmatter_does_not_abort_chunking():
         node, chunks = await chunker.chunk(path)
         assert node.front_matter.name == ""
         assert len(chunks) == 1
-        assert chunks[0].start_line == 4
-        assert "body" in chunks[0].text
+        assert (chunks[0].start_line, chunks[0].end_line) == (5, 5)
+        assert chunks[0].text == "H\n\nbody"
 
 
 @pytest.mark.asyncio

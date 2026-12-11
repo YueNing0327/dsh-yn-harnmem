@@ -421,7 +421,9 @@ class ZvecLocalFileStore(LocalFileStore):
 
     # -- search -----------------------------------------------------------
 
+    @BaseFileStore.serialized
     async def vector_search(self, query: str, limit: int, search_filter: dict) -> list[FileChunk]:
+        self._require_readable_index()
         if self.embedding_store is None or self._embedding_rebuild_pending or not query or limit <= 0:
             return []
         index_empty = self._collection is None or not self._indexed_ids

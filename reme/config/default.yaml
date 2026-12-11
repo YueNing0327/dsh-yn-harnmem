@@ -18,7 +18,7 @@ jobs:
         monitor_type: file_store
         dispatch_steps:
           - backend: update_index_step
-            persist: False
+            persist: True
 
   resource_watch_loop:
     backend: background

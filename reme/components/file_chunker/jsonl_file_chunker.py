@@ -158,6 +158,7 @@ class JsonlFileChunker(BaseFileChunker):
                 ).set_hash_id(),
             )
 
+        FileChunk.assign_content_ids(file_chunks)
         node = FileNode(
             path=rel_path,
             st_mtime=stat.st_mtime,

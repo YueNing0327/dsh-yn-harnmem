@@ -192,8 +192,13 @@ class Application(BaseComponent):
             stream_jobs = [j for j in jobs if isinstance(j, StreamJob)]
             background_jobs = [j for j in jobs if isinstance(j, BackgroundJob) and not isinstance(j, CronJob)]
             cron_jobs = [j for j in jobs if isinstance(j, CronJob)]
-            for c in components + base_jobs + stream_jobs + background_jobs + cron_jobs:
-                await self._start_one(c)
+            for component in components:
+                await self._start_one(component)
+            from ..steps.index.init_changes import recover_watched_index
+
+            await recover_watched_index(self.context)
+            for job in base_jobs + stream_jobs + background_jobs + cron_jobs:
+                await self._start_one(job)
 
     async def _start_one(self, c: BaseComponent) -> None:
         """Start one component and record it for ordered shutdown."""

@@ -16,13 +16,13 @@ Markdown files mutable.
 
 import frontmatter
 
-from ._base import frontmatter_target
-from ..base_step import BaseStep
+from ._base import _FileIOStep, frontmatter_target
+from ._file_io import write_file_safe
 from ...core.registry import R
 
 
 @R.register("frontmatter_delete_step")
-class FrontmatterDeleteStep(BaseStep):
+class FrontmatterDeleteStep(_FileIOStep):
     """Remove keys from a Markdown file's frontmatter."""
 
     async def execute(self):
@@ -50,7 +50,11 @@ class FrontmatterDeleteStep(BaseStep):
                         else:
                             missing.append(key)
                     if deleted:
-                        target.write_text(frontmatter.dumps(post), encoding="utf-8")
+                        await write_file_safe(target, frontmatter.dumps(post))
+                        try:
+                            await self._index_file_changes([target])
+                        except Exception as exc:
+                            payload["error"] = str(exc)
                     payload.update(deleted=deleted, missing=missing, frontmatter=dict(post.metadata))
 
         if "error" in payload:

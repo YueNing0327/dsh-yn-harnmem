@@ -43,14 +43,14 @@ bypass the scope.
 import shutil
 from pathlib import Path
 
+from ._base import _FileIOStep
 from ._path import check_path_permission, resolve_path
-from ..base_step import BaseStep
 from ...core.registry import R
 from ...utils.documents.wikilink_handler import WikilinkHandler
 
 
 @R.register("move_step")
-class MoveStep(BaseStep):
+class MoveStep(_FileIOStep):
     """Move ``src_path`` to ``dst_path`` within the workspace (copy → retarget → unlink)."""
 
     async def execute(self):
@@ -157,6 +157,11 @@ class MoveStep(BaseStep):
             payload["src_removed"] = False
             payload["src_remove_error"] = f"unlink raised: {exc!r}"
 
+        rewritten = [row["path"] for row in (payload.get("retarget") or {}).get("by_file", [])]
+        try:
+            await self._index_file_changes([src_abs, dst_abs, *rewritten])
+        except Exception as exc:
+            payload["error"] = str(exc)
         return payload
 
 

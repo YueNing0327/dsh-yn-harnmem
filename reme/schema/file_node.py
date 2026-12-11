@@ -11,6 +11,7 @@ class FileNode(BaseModel):
 
     path: str = Field(default=..., description="Path relative to the workspace")
     st_mtime: float = Field(default=..., description="Filesystem mtime (seconds)")
+    source_version: tuple[int, ...] | None = Field(default=None, description="Source stat identity used for recovery")
     links: list[FileLink] = Field(default_factory=list, description="Outgoing document links")
     chunk_ids: list[str] = Field(default_factory=list, description="Owned FileChunk ids")
     front_matter: FileFrontMatter = Field(default_factory=FileFrontMatter, description="Parsed front matter")

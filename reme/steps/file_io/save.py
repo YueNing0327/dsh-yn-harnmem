@@ -57,6 +57,7 @@ class SaveStep(_FileIOStep):
                     max_bytes=self.kwargs.get("max_bytes"),
                     expected_version=original if expected_mtime else None,
                 )
+                await self._index_file_changes([target])
             except FileChangedError:
                 current_mtime = None
                 with suppress(FileNotFoundError):

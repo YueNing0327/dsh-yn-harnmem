@@ -1,0 +1,9 @@
+{
+  "name": "twinwake",
+  "version": "0.4.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "Local lexical, temporal, and relational memory index (zero dependencies).",
+  "main": "index.js",
+  "files": ["index.js", "lib", "cordis.patch.yml"]
+}

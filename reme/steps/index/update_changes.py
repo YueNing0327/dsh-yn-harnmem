@@ -16,7 +16,7 @@ from ...core.registry import R
 from ...components.file_chunker import BaseFileChunker
 from ...enumeration import ComponentEnum
 from ...schema import FileChunk, FileNode
-from ...utils.files.file_version import FileChangedError, check_file_version
+from ...utils.files.file_version import FileChangedError, check_file_version, stat_version
 
 _SOURCE_CHANGE_RETRY_MARKER = "_source_changed"
 _INITIAL_SCAN_RECOVERY_PASSES = 1
@@ -417,6 +417,7 @@ class UpdateIndexStep(ChangeApplyStep):
         node, chunks = await self.chunk_file(path)
         after = path.stat()
         check_file_version(path, before, after)
+        node.source_version = stat_version(after)
         return node, chunks, after
 
     async def _try_upsert(
@@ -500,7 +501,11 @@ class UpdateIndexStep(ChangeApplyStep):
         await self.file_store.upsert([(node, chunks) for node, chunks, _ in items])
 
     async def delete_paths(self, paths: list[str]) -> None:
-        await self.file_store.delete(paths)
+        async with self.file_store._maintenance_guard():  # pylint: disable=protected-access
+            # A delete event can be overtaken by a successful synchronous save.
+            missing = [path for path in paths if not self._to_abs_path(path).is_file()]
+            if missing:
+                await self.file_store.delete(missing)
 
     async def dump_target(self) -> None:
         await self.file_store.dump()

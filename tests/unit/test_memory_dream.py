@@ -577,7 +577,10 @@ async def test_queued_summary_recovers_delivery_after_restart(tmp_path, monkeypa
 @pytest.mark.asyncio
 async def test_large_markdown_still_indexes_standard_links_without_a_block_ast(tmp_path, monkeypatch):
     from reme.components.file_chunker.markdown_file_chunker import MarkdownFileChunker
+    from reme.components.file_store.local_file_store import LocalFileStore
     import mistletoe.block_token
+
+    monkeypatch.chdir(tmp_path)
 
     source = tmp_path / "note.md"
     source.write_text(
@@ -588,12 +591,23 @@ async def test_large_markdown_still_indexes_standard_links_without_a_block_ast(t
     def forbidden_ast(*_args, **_kwargs):
         raise AssertionError("Large-document fallback must not construct a block AST")
 
-    monkeypatch.setattr(mistletoe.block_token, "Document", forbidden_ast)
     context = ApplicationContext(workspace_dir=str(tmp_path))
+    target = tmp_path / "digest/wiki/topic.md"
+    target.parent.mkdir(parents=True)
+    target.write_text("Topic body\n", encoding="utf-8")
     async with MarkdownFileChunker(max_ast_sections=1, app_context=context) as chunker:
-        node, chunks = await chunker.chunk(source)
+        target_file = await chunker.chunk(target)
+        with monkeypatch.context() as ast_guard:
+            ast_guard.setattr(mistletoe.block_token, "Document", forbidden_ast)
+            node, chunks = await chunker.chunk(source)
     assert chunks
     assert [(link.source_path, link.target_path) for link in node.links] == [("note.md", "digest/wiki/topic.md")]
+    async with LocalFileStore(name="markdown_fallback_test", embedding_store="") as store:
+        await store.upsert([(node, chunks), target_file])
+        indexed_node, = await store.get_nodes(["note.md"])
+        assert indexed_node.chunk_ids == [chunk.id for chunk in chunks]
+        outlinks = await store.get_outlinks("note.md")
+        assert [(link.source_path, link.target_path) for link in outlinks] == [("note.md", "digest/wiki/topic.md")]
 
 
 @pytest.mark.parametrize("action", ["send", "skip"])

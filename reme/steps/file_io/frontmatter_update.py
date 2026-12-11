@@ -1,7 +1,6 @@
 """``frontmatter_update_step`` — set frontmatter keys on a markdown file.
 
 Read-modify-write the YAML frontmatter; body content is untouched.
-The watcher / parser pick up the change asynchronously.
 
 Input shape: ``frontmatter_update_step path=foo.md metadata={"x": "y", "z": "w"}``
 — ``metadata`` is an explicit dict whose entries are merged into the
@@ -14,13 +13,13 @@ file's frontmatter (existing keys overwritten, missing keys inserted).
 
 import frontmatter
 
-from ._base import frontmatter_target
-from ..base_step import BaseStep
+from ._base import _FileIOStep, frontmatter_target
+from ._file_io import write_file_safe
 from ...core.registry import R
 
 
 @R.register("frontmatter_update_step")
-class FrontmatterUpdateStep(BaseStep):
+class FrontmatterUpdateStep(_FileIOStep):
     """Set frontmatter keys on a markdown file from a ``metadata`` dict.
 
     Permission: honors the request-scoped ``_allowed_paths`` constraint
@@ -62,7 +61,11 @@ class FrontmatterUpdateStep(BaseStep):
                 else:
                     post = frontmatter.loads(target.read_text(encoding="utf-8"))
                     post.metadata.update(metadata)
-                    target.write_text(frontmatter.dumps(post), encoding="utf-8")
+                    await write_file_safe(target, frontmatter.dumps(post))
+                    try:
+                        await self._index_file_changes([target])
+                    except Exception as exc:
+                        payload["error"] = str(exc)
                     payload["updated"] = metadata
 
         if "error" in payload:

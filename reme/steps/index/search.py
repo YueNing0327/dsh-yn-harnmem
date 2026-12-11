@@ -1,18 +1,19 @@
-"""Hybrid search over file_store using RRF fusion of vector + keyword results."""
+"""Hybrid search over file_store using 7:3 z-score fusion of vector + keyword results."""
 
 import asyncio
 import datetime
 import os
 from typing import Final
 
-from ._ranking import RRF_K, candidate_count
-from ._source_format import ALL_RETURNED_MESSAGE, NO_RESULTS_MESSAGE
+from ._ranking import HYBRID_CANDIDATES, fuse_search_candidates
+from ._section_budget import BUDGET, assemble_search_context, count_tokens
+from ._source_format import ALL_RETURNED_MESSAGE, NO_RESULTS_MESSAGE, render_chunk_entries
 from ._tool_context import _ToolContextMixin
 from ..base_step import BaseStep
 from ..file_io import extract_daily_date
 from ...core.registry import R
 from ...schema import FileChunk
-from ...utils.documents.link_expansion import expand_links, render_expansion_lines
+from ...utils.documents.link_expansion import expand_links
 from ...utils.files.paths import canonical_index_path
 
 _DEFAULT_LIMIT_ENV: Final = "REME_SEARCH_LIMIT"
@@ -38,7 +39,7 @@ def _filter_values(value: object) -> set:
 
 @R.register("search_step")
 class SearchStep(_ToolContextMixin, BaseStep):
-    """Hybrid search: run vector + keyword in parallel, fuse via RRF, filter, truncate."""
+    """Hybrid search: run vector + keyword in parallel, fuse via z-score, filter, truncate."""
 
     SEARCH_SEEN_KEY: Final[str] = "search_seen_chunk_ids"
 
@@ -50,40 +51,6 @@ class SearchStep(_ToolContextMixin, BaseStep):
     ):
         super().__init__(*args, **kwargs)
         self.seen_ttl_hours = seen_ttl_hours
-
-    @staticmethod
-    def _rrf_merge(
-        vector: list[FileChunk],
-        keyword: list[FileChunk],
-        vector_weight: float,
-    ) -> list[FileChunk]:
-        """Fuse two ranked lists with Reciprocal Rank Fusion, keyed by chunk.id."""
-        text_weight = 1.0 - vector_weight
-        merged: dict[str, FileChunk] = {}
-
-        for rank, chunk in enumerate(vector, start=1):
-            contrib = vector_weight / (RRF_K + rank)
-            c = chunk.model_copy(deep=False)
-            c.scores = {**chunk.scores, "vector": chunk.scores.get("vector", chunk.score), "score": contrib}
-            merged[c.id] = c
-
-        for rank, chunk in enumerate(keyword, start=1):
-            contrib = text_weight / (RRF_K + rank)
-            existing = merged.get(chunk.id)
-            if existing is not None:
-                existing.scores = {
-                    **existing.scores,
-                    "keyword": chunk.scores.get("keyword", chunk.score),
-                    "score": existing.scores["score"] + contrib,
-                }
-            else:
-                c = chunk.model_copy(deep=False)
-                c.scores = {**chunk.scores, "keyword": chunk.scores.get("keyword", chunk.score), "score": contrib}
-                merged[c.id] = c
-
-        results = list(merged.values())
-        results.sort(key=lambda r: r.score, reverse=True)
-        return results
 
     @staticmethod
     def _format_scores(scores: dict[str, float], hybrid: bool) -> str:
@@ -215,26 +182,11 @@ class SearchStep(_ToolContextMixin, BaseStep):
     async def execute(self):
         assert self.context is not None
         self.context.response.metadata.pop("empty_result", None)
+        self.context.response.metadata.pop("assembly", None)
         raw_query = self.context.get("query")
         query: str = "" if raw_query is None else str(raw_query).strip()
         limit: int = int(self.context.get("limit") or _default_limit())
         min_score: float = float(self.context.get("min_score") or 0.0)
-        # vector_weight: prefer agent-supplied context value; fallback to YAML kwargs / default 0.7.
-        # Convertible numeric inputs are clipped to [0.0, 1.0]; non-numeric inputs are silently ignored.
-        raw_vw = self.context.get("vector_weight")
-        vector_weight: float | None = None
-        if raw_vw is not None:
-            try:
-                vector_weight = float(raw_vw)
-            except (TypeError, ValueError):
-                self.logger.warning(
-                    f"[{self.name}] non-numeric vector_weight={raw_vw!r}; ignoring and using default 0.7",
-                )
-                vector_weight = None
-        if vector_weight is None:
-            vector_weight = float(self.kwargs.get("vector_weight", 0.7))
-        vector_weight = max(0.0, min(1.0, vector_weight))
-        candidate_multiplier: float = float(self.kwargs.get("candidate_multiplier", 5.0))
         expand_links_enabled = self.context.get("expand_links")
         if not isinstance(expand_links_enabled, bool):
             expand_links_enabled = bool(self.kwargs.get("expand_links", True))
@@ -248,6 +200,7 @@ class SearchStep(_ToolContextMixin, BaseStep):
         if not query:
             self.context.response.success = False
             self.context.response.answer = "Error: query cannot be empty"
+            self._assert_answer_budget()
             return self.context.response
         assert limit > 0, f"limit must be positive, got {limit}"
 
@@ -266,13 +219,14 @@ class SearchStep(_ToolContextMixin, BaseStep):
                     )
                     self.context.response.success = False
                     self.context.response.answer = f"Error: search call limit of {maximum} reached"
+                    self._assert_answer_budget()
                     return self.context.response
                 budget["count"] += 1
                 self.logger.info(
                     f"[{self.name}] search budget context={tool_context_id} " f"call={budget['count']}/{maximum}",
                 )
 
-        candidates = candidate_count(limit, candidate_multiplier)
+        candidates = HYBRID_CANDIDATES
         search_filter: dict = dict(self.context.get("search_filter", {}) or {})
         raw_tags = self.context.get("tags", []) or []
 
@@ -319,25 +273,25 @@ class SearchStep(_ToolContextMixin, BaseStep):
             self.context.response.answer = tag_error
             if tag_filter_metadata is not None:
                 self.context.response.metadata["tag_filter"] = tag_filter_metadata
+            self._assert_answer_budget()
             return self.context.response
 
         scope_prefix = self._apply_runtime_scope(search_filter)
 
-        text_weight = 1.0 - vector_weight
-        use_vector = vector_weight > 0.0
-        use_keyword = text_weight > 0.0
+        if os.getenv("REME_TWINWAKE") == "1":
+            from ...twinwake.search import run_search
 
-        if use_vector and use_keyword:
-            vector_results, keyword_results = await asyncio.gather(
-                self.file_store.vector_search(query, candidates, search_filter),
-                self.file_store.keyword_search(query, candidates, search_filter),
-            )
-        elif use_vector:
-            vector_results = await self.file_store.vector_search(query, candidates, search_filter)
-            keyword_results = []
-        else:
-            vector_results = []
-            keyword_results = await self.file_store.keyword_search(query, candidates, search_filter)
+            response = await run_search(self, query, search_filter, limit, min_score, tool_context_id)
+            if response is not None:
+                if tag_filter_metadata is not None:
+                    response.metadata["tag_filter"] = tag_filter_metadata
+                self._assert_answer_budget()
+                return response
+
+        vector_results, keyword_results = await asyncio.gather(
+            self.file_store.vector_search(query, candidates, search_filter),
+            self.file_store.keyword_search(query, candidates, search_filter),
+        )
 
         self.logger.info(
             f"[{self.name}] query={query!r} candidates={candidates} "
@@ -345,24 +299,9 @@ class SearchStep(_ToolContextMixin, BaseStep):
         )
 
         hybrid = bool(vector_results) and bool(keyword_results)
-        if not vector_results and not keyword_results:
-            fused: list[FileChunk] = []
-        elif not keyword_results:
-            fused = vector_results
-        elif not vector_results:
-            fused = keyword_results
-        else:
-            fused = self._rrf_merge(vector_results, keyword_results, vector_weight)
+        fused = await fuse_search_candidates(self.file_store, query, vector_results, keyword_results)
 
         if min_score > 0.0:
-            max_rrf_score = 1.0 / (RRF_K + 1)
-            if hybrid and min_score > max_rrf_score:
-                self.logger.warning(
-                    f"[{self.name}] min_score={min_score:g} exceeds the hybrid RRF maximum "
-                    f"{max_rrf_score:.8g}; all hybrid results will be filtered out. "
-                    "RRF scores are rank-based, not vector similarities or BM25 scores. "
-                    "Keep min_score=0 to disable filtering; single-branch queries use native scores.",
-                )
             fused = [c for c in fused if c.score >= min_score]
 
         pre_dedup_count = len(fused)
@@ -372,27 +311,33 @@ class SearchStep(_ToolContextMixin, BaseStep):
         else:
             fused = fused[:limit]
 
-        unique_paths = list(dict.fromkeys(c.path for c in fused))
-        link_expansion: dict[str, dict] = (
-            await expand_links(self.file_store, unique_paths, max_links_per_direction, path_prefix=scope_prefix)
-            if expand_links_enabled
-            else {}
+        async def load_links(paths):
+            return await expand_links(self.file_store, paths, max_links_per_direction, path_prefix=scope_prefix)
+
+        entries = render_chunk_entries(
+            fused,
+            self.config_value("session_dir"),
+            score_fn=lambda chunk: self._format_scores(chunk.scores, hybrid),
         )
-
-        answer_lines: list[str] = []
-        for c in fused:
-            answer_lines.append(
-                f"========== {c.path}:{c.start_line}-{c.end_line} "
-                f"[{self._format_scores(c.scores, hybrid)}] ==========\n{c.text}",
+        link_expansion: dict[str, dict] = {}
+        if fused:
+            assembly = await assemble_search_context(
+                self.file_store, fused, zip(fused, entries), search_filter, query,
+                load_links=load_links if expand_links_enabled else None,
             )
-            answer_lines.extend(render_expansion_lines(link_expansion.get(c.path, {})))
-
-        self.context.response.answer = "\n".join(answer_lines)
-        if not fused:
-            self.context.response.metadata["empty_result"] = {
-                "reason": "all_returned" if pre_dedup_count else "no_results",
-                "message": ALL_RETURNED_MESSAGE if pre_dedup_count else NO_RESULTS_MESSAGE,
+            self.context.response.answer = assembly.body
+            link_expansion = assembly.link_expansion
+            self.context.response.metadata["assembly"] = {
+                "tokens": assembly.tokens, "sections": assembly.sections,
             }
+        else:
+            message = ALL_RETURNED_MESSAGE if pre_dedup_count else NO_RESULTS_MESSAGE
+            self.context.response.answer = ""
+            self.context.response.metadata["empty_result"] = {
+                "reason": "all_returned" if pre_dedup_count else "no_results", "message": message,
+            }
+            self.context.response.metadata["assembly"] = {"tokens": 0, "sections": []}
+        self.logger.info(f"[{self.name}] assembly={self.context.response.metadata['assembly']}")
         self.context.response.metadata["results"] = [
             c.model_dump(exclude_none=True, exclude={"embedding"}) for c in fused
         ]
@@ -407,4 +352,10 @@ class SearchStep(_ToolContextMixin, BaseStep):
             self.context.response.metadata["tag_filter"] = tag_filter_metadata
         if dedup is not None:
             self.context.response.metadata["dedup"] = dedup
+        self._assert_answer_budget()
         return self.context.response
+
+    def _assert_answer_budget(self):
+        # Keep the hard bound even when Python runs with assertions optimized out.
+        if count_tokens(self.context.response.answer) > BUDGET:
+            raise AssertionError("Search answer exceeds the 4,500-token budget")

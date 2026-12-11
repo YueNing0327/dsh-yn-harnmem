@@ -18,6 +18,7 @@ class LocalFileGraph(BaseFileGraph):
         self._nodes: dict[str, FileNode] = {}
         self._inverse: dict[str, set[str]] = {}  # real target → sources
         self._pending: dict[str, set[str]] = {}  # virtual target → sources
+        self.transaction_owned = False
         self._graph_file: Path = self.component_metadata_path / f"{self.name}.jsonl.zst"
 
     # -- Lifecycle ---------------------------------------------------------
@@ -45,6 +46,8 @@ class LocalFileGraph(BaseFileGraph):
             self.logger.exception(f"Failed to load {self._graph_file}: {e}")
 
     async def dump(self) -> None:
+        if self.transaction_owned:
+            return
         try:
             write_jsonl_zst(self._graph_file, (n.model_dump_json() for n in self._nodes.values()))
             self.logger.info(f"Saved {len(self._nodes)} nodes to {self._graph_file}")
@@ -115,6 +118,11 @@ class LocalFileGraph(BaseFileGraph):
         canonical = [self.canonical_path(p) for p in paths]
         return [self._nodes[p] for p in canonical if p in self._nodes]
 
+    async def restore_nodes(self, nodes: dict[str, FileNode]) -> None:
+        self._nodes = nodes
+        self._dropped_chunk_ids.clear()
+        await self.rebuild_links()
+
     async def rebuild_links(self) -> None:
         self._inverse.clear()
         self._pending.clear()
@@ -126,7 +134,8 @@ class LocalFileGraph(BaseFileGraph):
         self._nodes.clear()
         self._inverse.clear()
         self._pending.clear()
-        self._graph_file.unlink(missing_ok=True)
+        if not self.transaction_owned:
+            self._graph_file.unlink(missing_ok=True)
 
     # -- Link access -------------------------------------------------------
 

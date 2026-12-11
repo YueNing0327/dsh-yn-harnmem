@@ -1,4 +1,4 @@
-"""In-memory file store with compressed JSONL persistence on close."""
+"""In-memory file store with transactional local index persistence."""
 
 import asyncio
 import base64
@@ -7,16 +7,20 @@ import hashlib
 import heapq
 import json
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 
 import numpy as np
+import zstandard as zstd
+from pydantic_core import to_json
 
 from .base_file_store import BaseFileStore
+from .index_journal import IndexJournal
 from ...core.registry import R
 from ..embedding_store import BaseEmbeddingStore
-from ..file_graph import BaseFileGraph
-from ..keyword_index import BaseKeywordIndex
+from ..file_graph import BaseFileGraph, LocalFileGraph
+from ..keyword_index import BaseKeywordIndex, BM25Index
 from ..tag_index import BaseTagIndex
 from ...enumeration import LinkScopeEnum
 from ...schema import FileChunk, FileLink, FileNode
@@ -79,7 +83,7 @@ def _metadata_value_matches(actual, expected) -> bool:
 
 @R.register("local")
 class LocalFileStore(BaseFileStore):
-    """In-memory file store with deferred JSONL persistence.
+    """In-memory file store with SQLite persistence for local graph and BM25.
 
     Composes ``embedding_store`` for vector retrieval, ``keyword_index`` for
     full-text retrieval, ``file_graph`` for node/link storage, and an optional
@@ -100,8 +104,6 @@ class LocalFileStore(BaseFileStore):
     ):
         super().__init__(**kwargs)
         from ..embedding_store import LocalEmbeddingStore
-        from ..file_graph import LocalFileGraph
-        from ..keyword_index import BM25Index
         from ..tag_index import LocalTagIndex
 
         if not embedding_store and not keyword_index:
@@ -134,6 +136,16 @@ class LocalFileStore(BaseFileStore):
         self._tag_index_rebuild_required = False
         self._tag_indexed_file_count = 0
         self._closing = False
+        self._journal: IndexJournal | None = None
+        self._journal_generation = 0
+        self._shard_compressor = zstd.ZstdCompressor(level=1)
+        self._shard_decompressor = zstd.ZstdDecompressor()
+        self._journal_keyword_config = ""
+        self._index_failed = False
+
+    @property
+    def transactional_index_enabled(self) -> bool:
+        return self._journal is not None
 
     @property
     def embedding_dimensions(self) -> int:
@@ -167,7 +179,24 @@ class LocalFileStore(BaseFileStore):
         await super()._start()
 
         load_started_at = time.monotonic()
-        await self.load()
+        self._index_failed = False
+        self._journal_generation = 0
+        if type(self.file_graph) is LocalFileGraph and (
+            self.keyword_index is None or type(self.keyword_index) is BM25Index
+        ):
+            journal_root = self.chunks_path.with_suffix(".shards")
+            self._journal_keyword_config = self._keyword_config()
+            self._journal = IndexJournal(journal_root)
+            self.file_graph.transaction_owned = True
+            if self.keyword_index is not None:
+                self.keyword_index.transaction_owned = True
+        try:
+            await self.load()
+        except BaseException:
+            if self._journal is not None:
+                self._journal.close()
+                self._journal = None
+            raise
         self.logger.info(
             f"{self.name}: file store load complete: chunks={len(self.file_chunks)}, "
             f"elapsed={time.monotonic() - load_started_at:.3f}s",
@@ -187,19 +216,19 @@ class LocalFileStore(BaseFileStore):
     async def _close(self) -> None:
         self._closing = True
         await self._cancel_embedding_backfill()
-        # Dependencies are closed separately by Application (reverse
-        # topological order) or BaseComponent (owned standalone dependencies).
-        # Persist only this store's local state here so each component writes
-        # exactly once during shutdown. Preserve the historical dump() hook for
-        # third-party subclasses that override it to write additional state.
-        if self.is_started:
-            if type(self).dump is LocalFileStore.dump:
-                await self._dump_owned_state()
-            else:
-                await self.dump()
-        self.file_chunks.clear()
-        self._keyword_indexed_text.clear()
-        await super()._close()
+        try:
+            if self.is_started and not self._index_failed:
+                if type(self).dump is LocalFileStore.dump:
+                    await self._dump_owned_state()
+                else:
+                    await self.dump()
+        finally:
+            if self._journal is not None:
+                self._journal.close()
+                self._journal = None
+            self.file_chunks.clear()
+            self._keyword_indexed_text.clear()
+            await super()._close()
 
     def _mark_embedding_unhealthy(self, reason: str) -> None:
         """Record a temporary provider failure while preserving the component."""
@@ -298,7 +327,10 @@ class LocalFileStore(BaseFileStore):
     # -- persistence ----------------------------------------------------------
 
     async def load(self) -> None:
-        """Load chunks from the JSONL file into memory; missing file is a no-op."""
+        """Load one published generation or bootstrap from the legacy snapshots."""
+        if self._journal is not None and await self._restore_journal():
+            await self._rebuild_tag_index("startup synchronization")
+            return
         started_at = time.monotonic()
         chunk_load_started_at = time.monotonic()
         if self.chunks_path.exists():
@@ -335,6 +367,8 @@ class LocalFileStore(BaseFileStore):
         keyword_sync_started_at = time.monotonic()
         await self._sync_keyword_index_from_chunks()
         self._keyword_pending_paths.clear()
+        if self._journal is not None:
+            self._commit_index(await self.file_graph.get_nodes())
         keyword_backend = type(self.keyword_index).__name__ if self.keyword_index is not None else "disabled"
         keyword_docs = getattr(self.keyword_index, "n_docs", 0) if self.keyword_index is not None else 0
         self.logger.info(
@@ -344,6 +378,103 @@ class LocalFileStore(BaseFileStore):
         self.logger.info(
             f"{self.name}: file store load phases complete: " f"elapsed={time.monotonic() - started_at:.3f}s",
         )
+
+    def _keyword_config(self) -> str:
+        if self.keyword_index is None:
+            return ""
+        return json.dumps(
+            [self.keyword_index._tokenizer_fingerprint(), self.keyword_index.index_version],
+            separators=(",", ":"),
+        )
+
+    async def _restore_journal(self) -> bool:
+        assert self._journal is not None and isinstance(self.file_graph, LocalFileGraph)
+        nodes: dict[str, FileNode] = {}
+        chunks: dict[str, FileChunk] = {}
+        keyword_rows = []
+        with self._journal.read() as (generation, slots, config, rows):
+            if not generation:
+                return False
+            for path, chunk_data, graph_data, keyword_data in rows:
+                node = FileNode.model_validate_json(graph_data)
+                lines = self._shard_decompressor.decompress(chunk_data).split(b"\n")
+                file_chunks = [self._deserialize_chunk(line) for line in lines if line]
+                ids = [chunk.id for chunk in file_chunks]
+                owned_ids = set(ids)
+                if (
+                    node.path != path
+                    or ids != node.chunk_ids
+                    or len(owned_ids) != len(ids)
+                    or any(chunk.path != path or chunk.id in chunks for chunk in file_chunks)
+                ):
+                    raise ValueError(f"Invalid graph/chunk shard for {path!r}")
+                terms = json.loads(self._shard_decompressor.decompress(keyword_data))
+                if any(row[1] not in owned_ids for row in terms):
+                    raise ValueError(f"Invalid BM25 references for {path!r}")
+                nodes[path] = node
+                chunks.update((chunk.id, chunk) for chunk in file_chunks)
+                keyword_rows.extend(terms)
+
+        self.file_chunks = chunks
+        await self.file_graph.restore_nodes(nodes)
+        self._journal_generation = generation
+        self._keyword_pending_paths.clear()
+        self._keyword_indexed_text = {}
+        if self.keyword_index is not None:
+            if config != self._journal_keyword_config:
+                await self._rebuild_keyword_index({cid: c.text for cid, c in chunks.items() if c.text})
+                self._commit_index(nodes.values())
+            else:
+                self.keyword_index.restore_shards(slots, keyword_rows)
+                self._keyword_indexed_text = {cid: chunk.text for cid, chunk in chunks.items() if chunk.text}
+        elif config:
+            # Preserve the graph/chunk generation if the lexical component was disabled.
+            self._commit_index(nodes.values())
+        return True
+
+    def _commit_index(self, nodes: Iterable[FileNode] = (), deleted: Iterable[str] = ()) -> None:
+        if self._journal is None:
+            return
+
+        def changes():
+            for path in deleted:
+                yield path, None
+            for node in nodes:
+                chunks = "\n".join(self._serialize_chunk(self.file_chunks[cid]) for cid in node.chunk_ids)
+                keyword = self.keyword_index.shard_rows(node.chunk_ids) if self.keyword_index is not None else []
+                yield node.path, (
+                    self._shard_compressor.compress(chunks.encode("utf-8")),
+                    node.model_dump_json().encode("utf-8"),
+                    self._shard_compressor.compress(
+                        to_json(keyword),
+                    ),
+                )
+
+        slots = self.keyword_index.slot_count if self.keyword_index is not None else 0
+        self._journal_generation = self._journal.commit(
+            self._journal_generation, slots, self._journal_keyword_config, changes(),
+        )
+
+    def _require_readable_index(self) -> None:
+        if self._index_failed:
+            raise RuntimeError("Index recovery failed; reopen the store")
+
+    @asynccontextmanager
+    async def _index_mutation(self):
+        self._require_readable_index()
+        try:
+            yield
+        except BaseException:
+            if self._journal is not None and self._journal_generation:
+                self._index_failed = True
+                if await self._restore_journal():
+                    self._mutation_generation += 1
+                    if self.embedding_store is not None and not self._embedding_rebuild_pending:
+                        await self._reset_vector_index()
+                        await self._finalize_embedding_reindex()
+                    await self._rebuild_tag_index("transaction recovery")
+                    self._index_failed = False
+            raise
 
     async def _drop_superseded_chunks(self) -> list[str]:
         """Remove chunk handles that lost a duplicate path-spelling merge.
@@ -371,15 +502,33 @@ class LocalFileStore(BaseFileStore):
         return dropped
 
     async def _repair_graph_chunk_consistency(self) -> bool:
-        """Clear torn graph/chunk state so the filesystem scan rebuilds it.
-
-        ``InitChangesStep`` uses file-graph nodes as the indexed-file snapshot.
-        A graph that survives a missing, truncated, or stale chunk store would
-        otherwise make the source files look up to date and permanently hide
-        the broken search index.
-        """
+        """Repair legacy snapshots before creating a journal generation."""
         assert self.file_graph is not None
         nodes = await self.file_graph.get_nodes()
+        if self._journal is not None:
+            invalid_paths = []
+            valid_ids: set[str] = set()
+            for node in nodes:
+                owned = set(node.chunk_ids)
+                if len(owned) != len(node.chunk_ids) or any(
+                    cid not in self.file_chunks or self.file_chunks[cid].path != node.path for cid in owned
+                ):
+                    invalid_paths.append(node.path)
+                else:
+                    valid_ids.update(owned)
+            orphaned = self.file_chunks.keys() - valid_ids
+            if invalid_paths or orphaned:
+                await self.file_graph.delete_nodes(invalid_paths)
+                for cid in orphaned:
+                    self.file_chunks.pop(cid)
+                self.logger.warning(
+                    f"{self.name}: repaired legacy index: invalid_paths={len(invalid_paths)}, "
+                    f"orphaned_chunks={len(orphaned)}",
+                )
+                return True
+            return False
+
+        # Other backends still use the historical repair path.
         graph_chunk_ids = {chunk_id for node in nodes for chunk_id in node.chunk_ids}
         stored_chunk_ids = set(self.file_chunks)
         missing = graph_chunk_ids - stored_chunk_ids
@@ -409,7 +558,7 @@ class LocalFileStore(BaseFileStore):
         return chunk if path == chunk.path else chunk.model_copy(update={"path": path})
 
     @staticmethod
-    def _deserialize_chunk(line: str) -> FileChunk:
+    def _deserialize_chunk(line: str | bytes) -> FileChunk:
         """Read compact vectors while retaining legacy JSON-list compatibility."""
         payload = json.loads(line)
         encoded = payload.pop(_EMBEDDING_F16_B64_FIELD, None)
@@ -503,7 +652,9 @@ class LocalFileStore(BaseFileStore):
         while True:
             generation = self._mutation_generation
             docs = {chunk_id: chunk.text for chunk_id, chunk in self.file_chunks.items() if chunk.text}
-            await self._rebuild_keyword_index(docs)
+            async with self._index_mutation():
+                await self._rebuild_keyword_index(docs)
+                self._commit_index(await self.file_graph.get_nodes())
             if generation == self._mutation_generation:
                 return {"indexed": len(docs), "scope": "bm25"}
 
@@ -537,6 +688,8 @@ class LocalFileStore(BaseFileStore):
                             f"embedding reindex incomplete: {len(missing)} chunks failed: {preview}",
                         )
                     await self._finalize_embedding_reindex()
+                if self._journal is not None:
+                    self._commit_index(await self.file_graph.get_nodes())
                 await self._dump_owned_state()
                 if self.embedding_store is not None:
                     await self.embedding_store.dump()
@@ -679,8 +832,13 @@ class LocalFileStore(BaseFileStore):
         )
         if filled and not self._embedding_rebuild_pending:
             try:
-                await self._after_embedding_backfill()
-                await self.dump()
+                async with self._maintenance_guard():
+                    self._require_readable_index()
+                    if self._journal is not None:
+                        async with self._index_mutation():
+                            self._commit_index(await self.file_graph.get_nodes())
+                    await self._after_embedding_backfill()
+                    await self.dump()
             except Exception:
                 self.logger.exception(f"{self.name}: failed to persist completed embedding backfill")
 
@@ -854,7 +1012,10 @@ class LocalFileStore(BaseFileStore):
 
     @BaseFileStore.serialized
     async def _dump_owned_state(self) -> None:
-        """Persist state owned by this store, excluding dependency snapshots."""
+        """Persist legacy snapshots for stores using other graph/keyword backends."""
+        self._require_readable_index()
+        if self._journal is not None:
+            return
         try:
             # The chunk snapshot may contain staged text whose postings are still
             # old. Keep a rebuild marker until startup repairs and persists them.
@@ -882,12 +1043,15 @@ class LocalFileStore(BaseFileStore):
         """Persist a complete store/index/graph consistency checkpoint."""
         assert self.file_graph is not None
         await self._dump_owned_state()
+        if self._journal is not None:
+            return
         if self.keyword_index:
             await self.keyword_index.dump()
         await self.file_graph.dump()
 
     # -- maintenance -----------------------------------------------------------
 
+    @BaseFileStore.serialized
     async def optimize_index(self) -> None:
         """Idle-time maintenance: compact the keyword index when present.
 
@@ -895,7 +1059,15 @@ class LocalFileStore(BaseFileStore):
         debt; the keyword index may hold lazy-deleted docs, so delegate to its
         ``optimize_index`` for physical reclaim.
         """
-        if self.keyword_index:
+        if isinstance(self.keyword_index, BM25Index) and self._journal is not None:
+            # A compaction renumbers every live slot. Only checkpoint it when
+            # retirements are both material and a significant part of the index.
+            if self.keyword_index.slot_count - self.keyword_index.n_docs < max(1024, self.keyword_index.n_docs // 2):
+                return
+            async with self._index_mutation():
+                await self.keyword_index.optimize_index()
+                self._commit_index(await self.file_graph.get_nodes())
+        elif self.keyword_index:
             await self.keyword_index.optimize_index()
 
     # -- CRUD -----------------------------------------------------------------
@@ -933,6 +1105,22 @@ class LocalFileStore(BaseFileStore):
         files: list[tuple[FileNode, list[FileChunk]]],
     ) -> list[str]:
         """Store a normalized batch; return the handles the graph dropped."""
+        self._validate_chunk_ownership(files)
+        async with self._index_mutation():
+            dropped = await self._apply_canonical_batch(files)
+            self._commit_index(node for node, _ in files)
+            return dropped
+
+    def _validate_chunk_ownership(self, files: list[tuple[FileNode, list[FileChunk]]]) -> None:
+        ids: set[str] = set()
+        for node, chunks in files:
+            for chunk in chunks:
+                existing = self.file_chunks.get(chunk.id)
+                if chunk.id in ids or chunk.path != node.path or (existing is not None and existing.path != node.path):
+                    raise ValueError(f"Invalid chunk ownership for {node.path!r}: {chunk.id!r}")
+                ids.add(chunk.id)
+
+    async def _apply_canonical_batch(self, files: list[tuple[FileNode, list[FileChunk]]]) -> list[str]:
         assert self.file_graph is not None
 
         old_map = {n.path: n for n in await self.file_graph.get_nodes([node.path for node, _ in files])}
@@ -1031,10 +1219,16 @@ class LocalFileStore(BaseFileStore):
         cached: dict[str, CachedEmbedding] = {}
         if old_node is None:
             return cached
+        occurrences: Counter[str] = Counter()
         for cid in old_node.chunk_ids:
             old = self.file_chunks.pop(cid, None)
-            if self.embedding_store and old and old.embedding is not None:
-                cached[cid] = (old.text, old.embedding)
+            if self.embedding_store and old is not None:
+                occurrence = occurrences[old.text]
+                occurrences[old.text] += 1
+                if old.embedding is not None:
+                    entry = (old.text, old.embedding)
+                    cached[cid] = entry
+                    cached[FileChunk.content_id(old.path, occurrence, old.text)] = entry
         return cached
 
     def _reuse_or_queue_embedding(
@@ -1099,9 +1293,14 @@ class LocalFileStore(BaseFileStore):
         capture chunk ids for a vector index) can reuse it instead of querying the
         graph a second time.
         """
-        assert self.file_graph is not None
         if not nodes:
             return
+        async with self._index_mutation():
+            await self._apply_delete_nodes(nodes)
+            self._commit_index(deleted=(node.path for node in nodes))
+
+    async def _apply_delete_nodes(self, nodes: list[FileNode]) -> None:
+        assert self.file_graph is not None
         deleted_chunk_ids = [cid for n in nodes for cid in n.chunk_ids]
         for cid in deleted_chunk_ids:
             self.file_chunks.pop(cid, None)
@@ -1113,31 +1312,45 @@ class LocalFileStore(BaseFileStore):
             self._keyword_indexed_text.pop(cid, None)
         self._keyword_pending_paths.difference_update(n.path for n in nodes)
 
+    @BaseFileStore.serialized
     async def get_nodes(self, paths: list[str] | None = None) -> list[FileNode]:
+        self._require_readable_index()
         assert self.file_graph is not None
         return await self.file_graph.get_nodes(paths)
 
+    @BaseFileStore.serialized
     async def get_outlinks(
         self,
         path: str,
         scope: LinkScopeEnum = LinkScopeEnum.REAL,
     ) -> list[FileLink]:
+        self._require_readable_index()
         assert self.file_graph is not None
         return await self.file_graph.get_outlinks(path, scope)
 
+    @BaseFileStore.serialized
     async def get_inlinks(
         self,
         path: str,
         scope: LinkScopeEnum = LinkScopeEnum.REAL,
     ) -> list[FileLink]:
+        self._require_readable_index()
         assert self.file_graph is not None
         return await self.file_graph.get_inlinks(path, scope)
 
     @BaseFileStore.serialized
     async def clear(self) -> None:
+        async with self._index_mutation():
+            nodes = await self.file_graph.get_nodes() if self._journal_generation else ()
+            await self._clear_memory()
+            if self._journal_generation:
+                self._commit_index(deleted=(node.path for node in nodes))
+
+    async def _clear_memory(self) -> None:
         assert self.file_graph is not None
         self.file_chunks.clear()
-        self.chunks_path.unlink(missing_ok=True)
+        if self._journal is None:
+            self.chunks_path.unlink(missing_ok=True)
         if self.keyword_index:
             await self.keyword_index.clear()
         self._keyword_indexed_text.clear()
@@ -1160,7 +1373,34 @@ class LocalFileStore(BaseFileStore):
 
     # -- search ---------------------------------------------------------------
 
+    @BaseFileStore.serialized
+    async def score_search_candidates(
+        self,
+        query: str,
+        vector_ids: set[str],
+        keyword_ids: set[str],
+    ) -> tuple[dict[str, float], dict[str, float]]:
+        """Fill the available scores outside each branch's top-k, within the union only."""
+        vector_scores: dict[str, float] = {}
+        query_embedding = await self._get_query_embedding(query) if vector_ids else None
+        if query_embedding is not None:
+            vectors = {
+                key: chunk.embedding
+                for key in sorted(vector_ids)
+                if (chunk := self.file_chunks.get(key)) is not None and self._embedding_dim_matches(chunk.embedding)
+            }
+            if vectors:
+                similarities = batch_cosine_similarity(query_embedding.reshape(1, -1), np.stack(list(vectors.values())))
+                vector_scores = {key: float(score) for key, score in zip(vectors, similarities[0])}
+
+        keyword_scores: dict[str, float] = {}
+        if keyword_ids and self.keyword_index is not None:
+            keyword_scores = await self.keyword_index.score_documents(query, keyword_ids)
+        return vector_scores, keyword_scores
+
+    @BaseFileStore.serialized
     async def vector_search(self, query: str, limit: int, search_filter: dict) -> list[FileChunk]:
+        self._require_readable_index()
         if limit <= 0:
             return []
 
@@ -1206,7 +1446,9 @@ class LocalFileStore(BaseFileStore):
             for score, _neg_order, candidate in ranked
         ]
 
+    @BaseFileStore.serialized
     async def keyword_search(self, query: str, limit: int, search_filter: dict) -> list[FileChunk]:
+        self._require_readable_index()
         if not self.keyword_index or limit <= 0:
             return []
 
@@ -1393,7 +1635,9 @@ class LocalFileStore(BaseFileStore):
 
         return all(cls._value_matches(chunk.metadata.get(key), value) for key, value in metadata_filter.items())
 
+    @BaseFileStore.serialized
     async def rebuild_links(self) -> None:
         """Rebuild graph links via the underlying file graph."""
+        self._require_readable_index()
         assert self.file_graph is not None
         return await self.file_graph.rebuild_links()

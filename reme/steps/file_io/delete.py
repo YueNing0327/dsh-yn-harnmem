@@ -1,7 +1,6 @@
 """``file_delete`` — hard-delete a file or folder under the workspace (reports inbound refs).
 
-Removes the file (or folder tree) from disk; the watcher then prunes
-the affected chunks from all projections (vector / keyword / file_graph).
+Removes the file (or folder tree) from disk and prunes managed index entries.
 For **soft** deletion that keeps a file addressable, use
 ``property_update(status=archived)`` instead — that's the path
 structure.md's Decay algorithm is designed around.
@@ -27,10 +26,11 @@ in the workspace, including whole folders.
 """
 
 import shutil
+from collections.abc import Iterable
 from pathlib import Path
 
+from ._base import _FileIOStep
 from ._path import check_path_permission, resolve_path
-from ..base_step import BaseStep
 from ...core.registry import R
 from ...utils.documents.wikilink_handler import WikilinkHandler
 
@@ -42,7 +42,7 @@ def _is_inside(rel: str, folder_rel: str) -> bool:
 
 
 @R.register("delete_step")
-class DeleteStep(BaseStep):
+class DeleteStep(_FileIOStep):
     """Hard-delete the path at ``path`` (file or folder, relative to the workspace)."""
 
     async def execute(self):
@@ -84,7 +84,9 @@ class DeleteStep(BaseStep):
         if target.is_file():
             inbound = await WikilinkHandler.find_inbound(self.file_store, target=path)
             target.unlink()
+            index_error = await self._index_deletions([target])
             return {
+                **index_error,
                 "path": path,
                 "deleted": True,
                 "is_dir": False,
@@ -138,7 +140,9 @@ class DeleteStep(BaseStep):
                 deleted_files.append(rel)
 
             shutil.rmtree(target)
+            index_error = await self._index_deletions(workspace_dir / rel for rel in deleted_files)
             return {
+                **index_error,
                 "path": path,
                 "deleted": True,
                 "is_dir": True,
@@ -151,3 +155,10 @@ class DeleteStep(BaseStep):
             }
 
         return {"path": path, "error": "not found"}
+
+    async def _index_deletions(self, paths: Iterable[Path]) -> dict:
+        try:
+            await self._index_file_changes(paths)
+        except Exception as exc:
+            return {"error": str(exc)}
+        return {}

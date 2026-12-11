@@ -46,6 +46,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+twinwake = [
+    "agentscope[model-ollama]>=2.0.11,<2.1",
+    "tiktoken>=0.12,<1",
+]
 as = [
     "agentscope[model-ollama]==2.0.11",
 ]
@@ -113,6 +117,7 @@ include-package-data = true
 [tool.setuptools.package-data]
 "*" = ["py.typed", "**/*.yaml", "**/*.json"]
 "reme.components.tokenizer" = ["stopwords"]
+"reme.twinwake" = ["CONTRACT.md", "RELEASE.md", "LICENSE", "bridge.mjs", "core.mjs", "upstream/engine/*.mjs", "upstream/vendor/twinwake/package.json", "upstream/vendor/twinwake/lib/*.js"]
 
 [tool.setuptools.dynamic]
 version = { attr = "reme._version.__version__" }

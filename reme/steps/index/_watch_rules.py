@@ -34,3 +34,21 @@ def build_context_watch_rules(
         watch_suffixes=watch_suffixes,
         watch_filenames=watch_filenames,
     )
+
+def managed_index_job(app_context):
+    """Return the configured watched store and its startup scan options."""
+    from ...components.file_store import LocalFileStore
+    from ...enumeration import ComponentEnum
+
+    job = app_context.app_config.jobs.get("index_update_loop")
+    if job is None or not job.enabled or not job.steps:
+        return None
+    initial = job.steps[0]
+    options = initial.model_dump(exclude={"backend"})
+    if initial.backend != "init_changes_step" or options.get("monitor_type") != "file_store":
+        return None
+    name = options.get("monitor_name", "default")
+    store = app_context.components.get(ComponentEnum.FILE_STORE, {}).get(name)
+    if not isinstance(store, LocalFileStore) or not store.transactional_index_enabled:
+        return None
+    return job, options, name
