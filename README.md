@@ -27,6 +27,12 @@
 > [0.2.x](https://github.com/agentscope-ai/ReMe/tree/v0.2.0.6) ·
 > [MemoryScope](https://github.com/agentscope-ai/ReMe/tree/memoryscope_branch)
 
+**DeepSeek Harness desktop**
+
+This branch integrates TwinWake candidate expansion, source selection and evidence cards with ReMe. ReMe is licensed under Apache-2.0. The integrated TwinWake code retains its MIT license.
+
+[Project overview and attribution (中文)](https://github.com/YueNing0327/dsh-yn-reme#readme) · [ReMe license](./LICENSE) · [TwinWake license](./reme/twinwake/LICENSE)
+
 ## ✨ Why ReMe?
 
 🧠 ReMe turns conversations and resources into readable, editable, searchable, and interconnected Markdown memory. Agents
