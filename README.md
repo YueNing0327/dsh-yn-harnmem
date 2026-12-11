@@ -27,6 +27,12 @@
 > [0.2.x](https://github.com/agentscope-ai/ReMe/tree/v0.2.0.6) ·
 > [MemoryScope](https://github.com/agentscope-ai/ReMe/tree/memoryscope_branch)
 
+**DeepSeek Harness desktop**
+
+This branch maintains changes to ReMe (Apache-2.0). The desktop integration of TwinWake (MIT) lives on a separate branch.
+
+[Project overview and attribution (中文)](https://github.com/YueNing0327/dsh-yn-reme#readme) · [Desktop source](https://github.com/YueNing0327/dsh-yn-reme/tree/desktop/twinwake-p0-20261212)
+
 ## ✨ Why ReMe?
 
 🧠 ReMe turns conversations and resources into readable, editable, searchable, and interconnected Markdown memory. Agents

@@ -27,6 +27,10 @@
 > [0.2.x](https://github.com/agentscope-ai/ReMe/tree/v0.2.0.6) ·
 > [MemoryScope](https://github.com/agentscope-ai/ReMe/tree/memoryscope_branch)
 
+**DeepSeek Harness 桌面版**　本分支维护基于 ReMe（Apache-2.0）的改动。用于桌面检索的 TwinWake 移植（MIT）位于独立的桌面分支。
+
+[功能简介与开源署名](https://github.com/YueNing0327/dsh-yn-reme#readme) · [桌面版源码](https://github.com/YueNing0327/dsh-yn-reme/tree/desktop/twinwake-p0-20261212)
+
 ## ✨ 为什么选择 ReMe？
 
 🧠 ReMe 将对话和资料持续沉淀为可读、可编辑、可检索、相互链接的 Markdown 记忆。QwenPaw、DeepSeek Harness 等 Agent
