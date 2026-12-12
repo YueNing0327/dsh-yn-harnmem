@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { prepareCorpus, retrieve } from './core.mjs'
+import { corpusFromParsed, createIndexCursor, parseSingleSource, prepareCorpus, retrieve } from './core.mjs'
 
 const now = '2026-12-11T18:00:00+08:00'
 const source = (source_id, turn, time, text, speaker = 'user') => ({
@@ -589,4 +589,325 @@ test('whole-number exact matching rejects partial/reordered numbers and event-bo
     }),
   })
   assert.equal(evOut.card.avoid, '具体会议日期、会议时间')
+})
+
+test('incremental index cursor across growing, exact, and rewinding cutoffs matches full rebuild byte-for-byte with zero leakage', async () => {
+  const cursor = createIndexCursor()
+  const parsedAll = fixtures.map((s) => parseSingleSource(s))
+  const turnById = new Map(fixtures.map((s) => [s.source_id, s.turn]))
+
+  const steps = [
+    { cutoff: 45, expectedHit: false, expectedMode: 'full', base: ['old', 'old-other'] },
+    { cutoff: 72, expectedHit: true, expectedMode: 'append', base: ['seed', 'old-other'] },
+    { cutoff: 94, expectedHit: true, expectedMode: 'append', base: ['seed', 'old-other'] },
+    { cutoff: 94, expectedHit: true, expectedMode: 'exact', base: ['seed', 'old-other'] },
+    { cutoff: 72, expectedHit: true, expectedMode: 'rewind', base: ['seed', 'old-other'] },
+    { cutoff: 90, expectedHit: true, expectedMode: 'append', base: ['seed', 'old-other'] },
+  ]
+
+  for (const step of steps) {
+    const slicedRaw = fixtures.filter((s) => s.turn <= step.cutoff)
+    const slicedParsed = parsedAll.filter((p) => p.source.turn <= step.cutoff)
+    const reqBase = {
+      schema_version: 1,
+      now,
+      cutoff_turn: step.cutoff,
+      question: '我的' + topic + '，拿盒子时要一起看看什么？',
+      base_candidate_ids: step.base,
+    }
+
+    let fullPrompt = null
+    let fullCandidates = null
+    const fullOut = await retrieve(
+      { ...reqBase, sources: slicedRaw },
+      {
+        disableIncrementalIndex: true,
+        select(call) {
+          fullPrompt = JSON.stringify(call.messages)
+          fullCandidates = JSON.stringify(call.candidates)
+          return {
+            ids: call.candidates.slice(0, 3).map((c) => c.id),
+            due_ids: [],
+            link: '琥珀书签装盒',
+            must: ['银杏叶', '薄棉纸'],
+            avoid: '具体价格',
+          }
+        },
+      },
+    )
+
+    let incPrompt = null
+    let incCandidates = null
+    const metrics = {}
+    const incCorpus = corpusFromParsed(slicedParsed, { indexCursor: cursor })
+    const incOut = await retrieve(
+      reqBase,
+      {
+        corpus: incCorpus,
+        metrics,
+        select(call) {
+          incPrompt = JSON.stringify(call.messages)
+          incCandidates = JSON.stringify(call.candidates)
+          return {
+            ids: call.candidates.slice(0, 3).map((c) => c.id),
+            due_ids: [],
+            link: '琥珀书签装盒',
+            must: ['银杏叶', '薄棉纸'],
+            avoid: '具体价格',
+          }
+        },
+      },
+    )
+
+    assert.equal(metrics.index_cache_hit, step.expectedHit, `cutoff=${step.cutoff}`)
+    assert.equal(metrics.index_mode, step.expectedMode, `cutoff=${step.cutoff}`)
+    assert.deepEqual(incOut.candidate_source_ids, fullOut.candidate_source_ids, `candidates cutoff=${step.cutoff}`)
+    assert.deepEqual(incOut.appended_source_ids, fullOut.appended_source_ids, `appended cutoff=${step.cutoff}`)
+    assert.deepEqual(incOut.selected_source_ids, fullOut.selected_source_ids, `selected cutoff=${step.cutoff}`)
+    assert.equal(incPrompt, fullPrompt, `prompt byte-equality cutoff=${step.cutoff}`)
+    assert.equal(incCandidates, fullCandidates, `call.candidates byte-equality cutoff=${step.cutoff}`)
+    assert.deepEqual(incOut.card, fullOut.card, `card byte-equality cutoff=${step.cutoff}`)
+    assert.equal(incOut.rendered_card, fullOut.rendered_card, `rendered_card cutoff=${step.cutoff}`)
+
+    // Strict zero-leakage check across cutoffs
+    for (const sid of [...incOut.candidate_source_ids, ...incOut.appended_source_ids, ...incOut.selected_source_ids]) {
+      const t = turnById.get(sid)
+      assert.ok(t <= step.cutoff, `Leakage: source ${sid} (turn ${t}) > cutoff ${step.cutoff}`)
+    }
+    assert.ok(!incPrompt.includes('禁止出现在模型'), `Future marker leaked into prompt at cutoff=${step.cutoff}`)
+  }
+
+  // Concurrent isolation test: reqA pauses in select() while reqB advances cursor to a larger cutoff.
+  const cursorConc = createIndexCursor()
+  const sliceA = parsedAll.filter((p) => p.source.turn <= 72)
+  const sliceB = parsedAll.filter((p) => p.source.turn <= 94)
+  let releaseA
+  let pA
+  const gateA = new Promise((resolve) => { releaseA = resolve })
+  const startedA = new Promise((resolve) => {
+    pA = retrieve(
+      { schema_version: 1, now, cutoff_turn: 72, question: request.question, base_candidate_ids: ['seed', 'old-other'] },
+      {
+        corpus: corpusFromParsed(sliceA, { indexCursor: cursorConc }),
+        async select(call) {
+          resolve()
+          await gateA
+          return { ids: call.candidates.slice(0, 3).map((c) => c.id), link: '琥珀书签装盒', must: ['银杏叶'], avoid: '具体价格' }
+        },
+      },
+    )
+  })
+  await startedA
+  // Advance shared cursor while reqA is suspended in select()
+  await retrieve(
+    { schema_version: 1, now, cutoff_turn: 94, question: request.question, base_candidate_ids: ['seed', 'old-other'] },
+    { corpus: corpusFromParsed(sliceB, { indexCursor: cursorConc }) },
+  )
+  releaseA()
+  const outA = await pA
+  const refA = await retrieve(
+    { schema_version: 1, now, cutoff_turn: 72, question: request.question, sources: fixtures.filter((s) => s.turn <= 72), base_candidate_ids: ['seed', 'old-other'] },
+    {
+      disableIncrementalIndex: true,
+      select: (call) => ({ ids: call.candidates.slice(0, 3).map((c) => c.id), link: '琥珀书签装盒', must: ['银杏叶'], avoid: '具体价格' }),
+    },
+  )
+  assert.deepEqual(outA.card, refA.card)
+  assert.deepEqual(outA.candidate_source_ids, refA.candidate_source_ids)
+})
+
+test('persistent bridge reuses incremental index across visible_source_ids cutoffs with byte-identical output', async () => {
+  const bridgePath = fileURLToPath(new URL('./bridge.mjs', import.meta.url))
+  const proc = spawn(process.execPath, [bridgePath], { stdio: ['pipe', 'pipe', 'pipe'] })
+  const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity })
+  const pending = new Map()
+  const promptsByReq = new Map()
+  rl.on('line', (line) => {
+    const msg = JSON.parse(line)
+    if (msg.type === 'select') {
+      promptsByReq.set(msg.req_id, JSON.stringify(msg.call.messages))
+      const ids = msg.call.candidates.slice(0, 3).map((c) => c.id)
+      proc.stdin.write(JSON.stringify({
+        type: 'selection',
+        req_id: msg.req_id,
+        value: { ids, link: '琥珀书签装盒', must: ['银杏叶'], avoid: '' },
+      }) + '\n')
+      return
+    }
+    const waiter = pending.get(msg.req_id)
+    if (waiter) {
+      pending.delete(msg.req_id)
+      waiter(msg)
+    }
+  })
+  const rpc = (msg) => new Promise((resolve) => {
+    pending.set(msg.req_id, resolve)
+    proc.stdin.write(JSON.stringify(msg) + '\n')
+  })
+
+  try {
+    const up = await rpc({ type: 'upsert_sources', req_id: 'u1', sources: fixtures.filter((s) => s.turn <= 94) })
+    assert.equal(up.type, 'upserted')
+
+    const plan = [
+      { req_id: 'q1', cutoff: 45, hit: false, mode: 'full' },
+      { req_id: 'q2', cutoff: 72, hit: true, mode: 'append' },
+      { req_id: 'q3', cutoff: 94, hit: true, mode: 'append' },
+      { req_id: 'q4', cutoff: 94, hit: true, mode: 'exact' },
+      { req_id: 'q5', cutoff: 72, hit: true, mode: 'rewind' },
+    ]
+    for (const step of plan) {
+      const visibleSources = fixtures.filter((s) => s.turn <= step.cutoff)
+      const visibleIds = visibleSources.map((s) => s.source_id)
+      const wireReq = {
+        schema_version: 1,
+        now,
+        cutoff_turn: step.cutoff,
+        question: request.question,
+        base_candidate_ids: ['seed', 'old', 'old-other'].filter((id) => visibleIds.includes(id)),
+      }
+      const res = await rpc({
+        type: 'retrieve',
+        req_id: step.req_id,
+        request: wireReq,
+        visible_source_ids: visibleIds,
+        has_selector: true,
+      })
+      assert.equal(res.type, 'result')
+      assert.equal(res.timing.index_cache_hit, step.hit, step.req_id)
+      assert.equal(res.timing.index_mode, step.mode, step.req_id)
+
+      let refPrompt = null
+      const ref = await retrieve(
+        { ...wireReq, sources: visibleSources },
+        {
+          disableIncrementalIndex: true,
+          select(call) {
+            refPrompt = JSON.stringify(call.messages)
+            return { ids: call.candidates.slice(0, 3).map((c) => c.id), link: '琥珀书签装盒', must: ['银杏叶'], avoid: '' }
+          },
+        },
+      )
+      assert.deepEqual(res.result.candidate_source_ids, ref.candidate_source_ids, step.req_id)
+      assert.equal(promptsByReq.get(step.req_id), refPrompt, `prompt ${step.req_id}`)
+    }
+  } finally {
+    proc.stdin.write(JSON.stringify({ type: 'shutdown' }) + '\n')
+    rl.close()
+    await new Promise((resolve) => proc.once('exit', resolve))
+  }
+})
+
+test('globalTurnRecordCache invalidates on same-length middle text edit (陶瓷茶杯 -> 琥珀书签) and speaker edit', async () => {
+  const prefix = '平时整理书房木柜的时候顺便把旧铁盒翻出来擦干净，里面放着一只'
+  const suffix = '，准备过一阵子带到楼下工作室给朋友看看成色怎么样再决定怎么摆。'
+  assert.ok(prefix.length > 24 && suffix.length > 24)
+
+  const v1 = source('mid-edit', 3, '2026-09-11T16:00:00+08:00', prefix + '陶瓷茶杯' + suffix, 'user')
+  const v2 = source('mid-edit', 3, '2026-09-11T16:00:00+08:00', prefix + '琥珀书签' + suffix, 'user')
+  const v3 = source('mid-edit', 3, '2026-09-11T16:00:00+08:00', prefix + '琥珀书签' + suffix, 'assistant')
+  assert.equal(v1.utterances[0].text.length, v2.utterances[0].text.length)
+
+  const fillers = Array.from({ length: 24 }, (_, i) =>
+    source('pad-' + i, i + 10, '2026-11-01T08:00:00+08:00', '用闲置绳索绑住快递纸箱，往楼下走。'))
+  const anchor = source('anchor', 70, '2026-12-10T09:00:00+08:00', '小林问过琥珀书签要不要装盒。')
+  const cursor = createIndexCursor()
+
+  // Warm cache with v1 ("陶瓷茶杯")
+  const out1 = await retrieve(
+    {
+      schema_version: 1, now, cutoff_turn: 90,
+      question: '我的琥珀书签现在怎么样了？',
+      base_candidate_ids: ['anchor'],
+    },
+    { corpus: corpusFromParsed([v1, ...fillers, anchor].map(parseSingleSource), { indexCursor: cursor }) },
+  )
+  assert.ok(!out1.appended_source_ids.includes('mid-edit'), 'v1 without 琥珀书签 should not be appended')
+
+  // Same-length middle edit to v2 ("琥珀书签") MUST bypass stale globalTurnRecordCache and recall mid-edit
+  const out2 = await retrieve(
+    {
+      schema_version: 1, now, cutoff_turn: 90,
+      question: '我的琥珀书签现在怎么样了？',
+      base_candidate_ids: ['anchor'],
+    },
+    { corpus: corpusFromParsed([v2, ...fillers, anchor].map(parseSingleSource), { indexCursor: cursor }) },
+  )
+  assert.ok(out2.appended_source_ids.includes('mid-edit'), 'v2 with 琥珀书签 must be recalled after middle edit')
+
+  // Speaker change (user -> assistant) with identical text MUST also produce distinct record (verified via card/prompt)
+  let promptV2 = ''
+  let promptV3 = ''
+  await retrieve(
+    { schema_version: 1, now, cutoff_turn: 90, question: '琥珀书签怎么样了？', sources: [v2, anchor], base_candidate_ids: ['mid-edit', 'anchor'] },
+    { select(call) { promptV2 = call.messages[1].content; return { ids: [1], link: '', must: [], avoid: '' } } },
+  )
+  await retrieve(
+    { schema_version: 1, now, cutoff_turn: 90, question: '琥珀书签怎么样了？', sources: [v3, anchor], base_candidate_ids: ['mid-edit', 'anchor'] },
+    { select(call) { promptV3 = call.messages[1].content; return { ids: [1], link: '', must: [], avoid: '' } } },
+  )
+  assert.notEqual(promptV2, promptV3)
+  assert.match(promptV3, /"speaker":"assistant"/)
+})
+
+test('persistent bridge rejects stale source_id version via expected_source_hashes with sources_missing', async () => {
+  const bridgePath = fileURLToPath(new URL('./bridge.mjs', import.meta.url))
+  const proc = spawn(process.execPath, [bridgePath], { stdio: ['pipe', 'pipe', 'pipe'] })
+  const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity })
+  const pending = new Map()
+  rl.on('line', (line) => {
+    const msg = JSON.parse(line)
+    const waiter = pending.get(msg.req_id)
+    if (waiter) {
+      pending.delete(msg.req_id)
+      waiter(msg)
+    }
+  })
+  const rpc = (msg) => new Promise((resolve) => {
+    pending.set(msg.req_id, resolve)
+    proc.stdin.write(JSON.stringify(msg) + '\n')
+  })
+
+  try {
+    const sV1 = source('same-id', 1, '2026-12-10T09:00:00+08:00', '旧版本正文内容')
+    const sV2 = source('same-id', 1, '2026-12-10T09:00:00+08:00', '新版本正文内容')
+    const up1 = await rpc({ type: 'upsert_sources', req_id: 'u1', sources: [sV1], source_hashes: ['hash-v1'] })
+    assert.equal(up1.type, 'upserted')
+    // Concurrent writer overwrites same-id with v2 before v1 retrieve arrives
+    const up2 = await rpc({ type: 'upsert_sources', req_id: 'u2', sources: [sV2], source_hashes: ['hash-v2'] })
+    assert.equal(up2.type, 'upserted')
+
+    const wireReq = {
+      schema_version: 1,
+      now,
+      cutoff_turn: null,
+      question: '旧版本正文',
+      base_candidate_ids: ['same-id'],
+    }
+    const staleRes = await rpc({
+      type: 'retrieve',
+      req_id: 'r-stale',
+      request: wireReq,
+      visible_source_ids: ['same-id'],
+      expected_source_hashes: ['hash-v1'],
+      has_selector: false,
+    })
+    assert.equal(staleRes.type, 'sources_missing')
+    assert.deepEqual(staleRes.missing_ids, ['same-id'])
+
+    const freshRes = await rpc({
+      type: 'retrieve',
+      req_id: 'r-fresh',
+      request: wireReq,
+      visible_source_ids: ['same-id'],
+      expected_source_hashes: ['hash-v2'],
+      has_selector: false,
+    })
+    assert.equal(freshRes.type, 'result')
+    assert.equal(freshRes.result.selected_sources[0].utterances[0].text, '新版本正文内容')
+  } finally {
+    proc.stdin.write(JSON.stringify({ type: 'shutdown' }) + '\n')
+    rl.close()
+    await new Promise((resolve) => proc.once('exit', resolve))
+  }
 })

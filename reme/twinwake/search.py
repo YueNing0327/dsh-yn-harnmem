@@ -27,7 +27,12 @@ from .projection import (
 from .selector import SelectorCancelledError, SelectorTimeoutError, build_selector
 from ..components.file_store.local_file_store import LocalFileStore
 from ..components.keyword_index.bm25_index import BM25Index
-from ..steps.index._ranking import HYBRID_CANDIDATES, fuse_search_candidates
+from ..steps.index._ranking import (
+    HYBRID_CANDIDATES,
+    demote_daily_index_hits,
+    fuse_search_candidates,
+    is_daily_index_path,
+)
 from ..steps.index._section_budget import BUDGET, count_tokens
 from ..steps.index._source_format import ALL_RETURNED_MESSAGE, NO_RESULTS_MESSAGE, is_session_path
 from ..utils.files.paths import canonical_index_path
@@ -237,25 +242,29 @@ def _meta_fingerprint_item(meta):
     if not meta:
         return None
     try:
-        return tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in sorted(meta.items()))
+        items = tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in sorted(meta.items()))
+        hash(items)
+        return items
     except TypeError:
         return json.dumps(meta, sort_keys=True, ensure_ascii=False, default=str, separators=(",", ":"))
 
 
 def _fast_store_snapshot_signature(store):
     chunks = store.file_chunks
-    if len(chunks) <= 256:
+    n = len(chunks)
+    if n <= 256:
         return _store_snapshot_signature(store)
     # Large stores (e.g. M02 per-question physical slices): avoid hashing 9MB+ text
-    # on every new store instance; identity tuple already captures length, object refs,
-    # text ref/len, line intervals, and metadata values.
+    # on every new store instance; identity tuple captures length, object refs,
+    # path, text ref/len, line intervals, and filtering-relevant metadata values.
     return (
-        len(chunks),
+        n,
         id(store.keyword_index),
         tuple(
             (
                 key,
                 id(chunk),
+                getattr(chunk, "path", ""),
                 id(getattr(chunk, "text", None)),
                 len(getattr(chunk, "text", "") or ""),
                 getattr(chunk, "start_line", None),
@@ -316,6 +325,8 @@ async def _scoped_retrieval(step, query, search_filter, settings, now):
         else None
     )
 
+    r1_opt = os.getenv("REME_TWINWAKE_R1_OPT", "1") != "0"
+
     # All bundled backends derive from LocalFileStore. Freeze membership, then
     # release the maintenance guard before invoking the selector.
     async with store._maintenance_guard():
@@ -323,7 +334,7 @@ async def _scoped_retrieval(step, query, search_filter, settings, now):
         store_sig = _fast_store_snapshot_signature(store)
         cache = _snapshot_cache_for(store)
         cache_key = (
-            (store_sig, session_dir, filter_key, vis_key)
+            (store_sig, session_dir, filter_key, vis_key, r1_opt)
             if filter_key is not _UNHASHABLE
             else None
         )
@@ -350,6 +361,7 @@ async def _scoped_retrieval(step, query, search_filter, settings, now):
             ordered_sources = cached["ordered_sources"]
             ordered_hashes = cached["ordered_hashes"]
             snapshot_cache_hit = True
+            bm25_rebuilt = False
         else:
             matches = store._prepare_search_filter(search_filter)
             matched_chunks = [chunk for chunk in store.file_chunks.values() if matches(chunk)]
@@ -359,10 +371,33 @@ async def _scoped_retrieval(step, query, search_filter, settings, now):
                 visibility=vis,
                 now=now,
             )
-            if vis is None and len(evidence) == len(matched_chunks):
-                search_store, native_filter = store, search_filter
+            bm25_rebuilt = False
+            if r1_opt:
+                all_visible_unfiltered = (
+                    len(evidence) == len(matched_chunks)
+                    and len(matched_chunks) == len(store.file_chunks)
+                )
+                if all_visible_unfiltered or (vis is None and len(evidence) == len(matched_chunks)):
+                    if (
+                        vis is not None
+                        and store.keyword_index is not None
+                        and not isinstance(store.keyword_index, BM25Index)
+                    ):
+                        raise ValueError("Historical TwinWake requires the native BM25 index")
+                    search_store, native_filter = store, search_filter
+                else:
+                    if len(evidence) > 512:
+                        search_store = await asyncio.to_thread(_HistoricalPrefix, store, evidence)
+                    else:
+                        search_store = _HistoricalPrefix(store, evidence)
+                    native_filter = {}
+                    bm25_rebuilt = True
             else:
-                search_store, native_filter = _HistoricalPrefix(store, evidence), {}
+                if vis is None and len(evidence) == len(matched_chunks):
+                    search_store, native_filter = store, search_filter
+                else:
+                    search_store, native_filter = _HistoricalPrefix(store, evidence), {}
+                    bm25_rebuilt = True
             ordered_sources = chronological(evidence)
             ordered_hashes = [hash_by_id[src["source_id"]] for src in ordered_sources]
             snapshot_cache_hit = False
@@ -393,6 +428,7 @@ async def _scoped_retrieval(step, query, search_filter, settings, now):
         "ordered_sources": ordered_sources,
         "ordered_hashes": ordered_hashes,
         "snapshot_cache_hit": snapshot_cache_hit,
+        "bm25_rebuilt": bm25_rebuilt,
     }
     return evidence, vector, keyword, fused, snapshot_meta
 
@@ -440,6 +476,10 @@ async def _run(step, query, search_filter, limit, min_score, tool_context_id, se
     prepare_ms = round((monotonic() - prepare_start) * 1000.0, 2)
 
     hybrid = bool(vector and keyword)
+    daily_dir = str(step.config_value("daily_dir") or "daily")
+    # A derived day index is link rows only: keep its score, rank it below notes
+    # before candidate truncation, limit slicing, and tool-context deduplication.
+    fused = demote_daily_index_hits(fused, daily_dir)
     cap = min(len(dict.fromkeys(chunk.id for chunk in fused if chunk.id in evidence)), _MAX_BASE)
     scored = {c.id: c for c in fused if c.id in evidence and (min_score <= 0 or c.score >= min_score)}
     eligible = list(scored)
@@ -476,6 +516,7 @@ async def _run(step, query, search_filter, limit, min_score, tool_context_id, se
             "bridge_ms": 0.0,
             "model_ms": 0.0,
             "snapshot_cache_hit": snapshot_meta["snapshot_cache_hit"],
+            "bm25_rebuilt": snapshot_meta["bm25_rebuilt"],
         },
     }
     if candidate_ids:
@@ -532,11 +573,17 @@ async def _run(step, query, search_filter, limit, min_score, tool_context_id, se
                 ),
                 "model_ms": bridge_timing.get("model_ms", 0.0),
                 "snapshot_cache_hit": snapshot_meta["snapshot_cache_hit"],
+                "bm25_rebuilt": snapshot_meta["bm25_rebuilt"],
                 "corpus_cache_hit": bridge_timing.get("corpus_cache_hit", False),
                 "index_cache_hit": bridge_timing.get("index_cache_hit", False),
+                "index_mode": bridge_timing.get("index_mode", "none"),
             }
             if trace["selection_path"] == "model" and from_model:
-                selected, card = from_model, result["card"]
+                selected = sorted(
+                    from_model,
+                    key=lambda key: is_daily_index_path(evidence[key].chunk.path, daily_dir),
+                )
+                card = result["card"]
             elif trace["selection_path"] == "fallback":
                 step.logger.warning(
                     "TwinWake fallback request_id=%s reason=%s prepare_ms=%.1f bridge_ms=%.1f model_ms=%.1f",
@@ -588,6 +635,7 @@ async def _run(step, query, search_filter, limit, min_score, tool_context_id, se
                     "bridge_ms": bridge_ms,
                     "model_ms": model_ms,
                     "snapshot_cache_hit": snapshot_meta["snapshot_cache_hit"],
+                    "bm25_rebuilt": snapshot_meta["bm25_rebuilt"],
                 },
             }
             if stderr_preview:

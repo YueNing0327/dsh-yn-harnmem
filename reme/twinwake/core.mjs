@@ -2,6 +2,7 @@ import {
   MnemonicEngine, buildPortIndexes, portRecordTraits, portQueryTraits, validateEvidenceCardR17,
   inlineDateHintsV2, clockContextLine, resolveAllDates,
 } from './upstream/engine/worker.mjs'
+import { indexRecord } from './upstream/vendor/twinwake/lib/recall.js'
 
 export const CORE_VERSION = 'twinwake-r18-port/1.0.0'
 const stage = 'r11-pin'
@@ -27,22 +28,26 @@ const GLOBAL_TURN_RECORD_CACHE_LIMIT = 32768
 const globalTurnRecordCache = new Map()
 const WORKER_TZ_OFFSET_MIN = 480
 
+function singleBlockContentKey(source, ms) {
+  const utts = source.utterances
+  let key = `${source.source_id}\u0000${source.start_line ?? ''}\u0000${source.end_line ?? ''}\u0000${ms ?? ''}\u0000${utts.length}`
+  for (let j = 0; j < utts.length; j += 1) {
+    const u = utts[j]
+    key += `\u0002${u.speaker ?? ''}\u0003${u.text.length}\u0003${u.text}`
+  }
+  return key
+}
+
 function blockContentKey(blocks) {
+  if (blocks.length === 1) {
+    const b = blocks[0]
+    return b.contentKey ?? singleBlockContentKey(b.source, b.ms)
+  }
   let key = ''
   for (let i = 0; i < blocks.length; i += 1) {
-    const { source, ms } = blocks[i]
-    const utts = source.utterances
-    let textLen = 0
-    let head = ''
-    let tail = ''
-    for (let j = 0; j < utts.length; j += 1) {
-      const t = utts[j].text
-      textLen += t.length
-      if (!head && t) head = t.slice(0, 24)
-      if (t) tail = t.slice(-24)
-    }
+    const b = blocks[i]
     if (i > 0) key += '\u0001'
-    key += `${source.source_id}|${source.start_line ?? ''}|${source.end_line ?? ''}|${ms ?? ''}|${utts.length}|${textLen}|${head}|${tail}`
+    key += b.contentKey ?? singleBlockContentKey(b.source, b.ms)
   }
   return key
 }
@@ -111,7 +116,7 @@ function parseSource(raw, ids) {
     if (raw[key] != null) source[key] = integer(raw[key], 1, key)
   }
   if (source.start_line > source.end_line) throw new TypeError('Invalid source line interval')
-  return { source, ms }
+  return { source, ms, contentKey: singleBlockContentKey(source, ms) }
 }
 
 export function parseSingleSource(raw) {
@@ -119,12 +124,130 @@ export function parseSingleSource(raw) {
   return parseSource(raw, ids)
 }
 
-export function corpusFromParsed(parsed) {
+export function createIndexCursor() {
+  return {
+    records: [],
+    indexes: null,
+  }
+}
+
+function hasRecordKeywordsOrTags(rec) {
+  return Boolean((rec.keywords && rec.keywords.length) || (rec.tags && rec.tags.length))
+}
+
+function rewindActiveIndex(index, prevRecords, targetLen) {
+  for (let idx = prevRecords.length - 1; idx >= targetLen; idx -= 1) {
+    const rec = prevRecords[idx]
+    const recId = rec.id
+    const g = index.grams.get(recId)
+    const baseLen = index.docLen.get(recId) || 0
+    index.totalLen = Math.max(0, index.totalLen - baseLen)
+    index.docCount = Math.max(0, index.docCount - 1)
+    if (g) {
+      for (const t of g.keys()) {
+        const nextDf = (index.df.get(t) || 0) - 1
+        if (nextDf <= 0) index.df.delete(t)
+        else index.df.set(t, nextDf)
+        const arr = index.postings.get(t)
+        if (arr) {
+          while (arr.length && arr[arr.length - 1] >= idx) arr.pop()
+          if (!arr.length) index.postings.delete(t)
+        }
+      }
+    }
+    index.grams.delete(recId)
+    index.baseGrams.delete(recId)
+    index.docLen.delete(recId)
+    index.keywords.delete(recId)
+  }
+  index.n = index.docCount || 1
+  index.avgLen = index.totalLen / index.n || 1
+}
+
+function acquirePortIndexes(records, cursor, { disableIncrementalIndex = false } = {}) {
+  const r1Opt = !disableIncrementalIndex && process.env.REME_TWINWAKE_R1_OPT !== '0'
+  if (!r1Opt || !cursor) {
+    return { indexes: buildPortIndexes(records), indexCacheHit: false, indexMode: 'full', shared: false }
+  }
+  if (cursor.indexes) {
+    const prev = cursor.records
+    const prevLen = prev.length
+    const newLen = records.length
+    const minLen = Math.min(prevLen, newLen)
+    let commonLen = 0
+    while (commonLen < minLen) {
+      const a = prev[commonLen]
+      const b = records[commonLen]
+      if (
+        a.id !== b.id ||
+        a.text !== b.text ||
+        hasRecordKeywordsOrTags(a) ||
+        hasRecordKeywordsOrTags(b)
+      ) {
+        break
+      }
+      commonLen += 1
+    }
+
+    if (commonLen === prevLen && prevLen === newLen) {
+      cursor.records = records
+      return { indexes: cursor.indexes, indexCacheHit: true, indexMode: 'exact', shared: true }
+    }
+
+    const rewindCount = prevLen - commonLen
+    const appendCount = newLen - commonLen
+    const canIncremental =
+      commonLen > 0 &&
+      (rewindCount === 0 || (rewindCount + appendCount < newLen))
+
+    if (canIncremental) {
+      let safeKeywords = true
+      for (let i = commonLen; i < newLen; i += 1) {
+        if (hasRecordKeywordsOrTags(records[i])) {
+          safeKeywords = false
+          break
+        }
+      }
+      if (safeKeywords) {
+        for (let i = commonLen; i < prevLen; i += 1) {
+          if (hasRecordKeywordsOrTags(prev[i])) {
+            safeKeywords = false
+            break
+          }
+        }
+      }
+      if (safeKeywords) {
+        const { activeIndex, activeFullBigramBm } = cursor.indexes
+        if (rewindCount > 0) {
+          rewindActiveIndex(activeIndex, prev, commonLen)
+          activeFullBigramBm.rewind(commonLen)
+        }
+        for (let i = commonLen; i < newLen; i += 1) {
+          indexRecord(activeIndex, records[i], i)
+          activeFullBigramBm.add(records[i].text)
+        }
+        cursor.records = records
+        const indexMode = rewindCount === 0
+          ? 'append'
+          : (appendCount === 0 ? 'rewind' : 'rewind_append')
+        return { indexes: cursor.indexes, indexCacheHit: true, indexMode, shared: true }
+      }
+    }
+  }
+
+  const indexes = buildPortIndexes(records)
+  cursor.records = records
+  cursor.indexes = indexes
+  return { indexes, indexCacheHit: false, indexMode: 'full', shared: true }
+}
+
+export function corpusFromParsed(parsed, { indexCursor = null } = {}) {
   return {
     parsed,
     sourceCount: parsed.length,
     sliceCache: new Map(),
     groupRecordCache: null,
+    indexCursor,
   }
 }
 
@@ -140,6 +263,7 @@ export function prepareCorpus(sources) {
     sourceCount: parsed.length,
     sliceCache: new Map(),
     groupRecordCache: new Map(),
+    indexCursor: createIndexCursor(),
   }
 }
 
@@ -530,7 +654,7 @@ const SAFE_SELECTOR_ERROR_CODES = new Set([
   'model_error',
 ])
 
-export async function retrieve(request, { select, audit, corpus, metrics } = {}) {
+export async function retrieve(request, { select, audit, corpus, metrics, indexCursor, disableIncrementalIndex = false } = {}) {
   const hasCorpus = Boolean(corpus && Array.isArray(corpus.parsed))
   const { now, cutoff, limits, profile, tzOffsetMinutes, allowedSourceIds } = normalizeMeta(request, hasCorpus)
   const activeCorpus = hasCorpus ? corpus : prepareCorpus(request.sources)
@@ -543,21 +667,33 @@ export async function retrieve(request, { select, audit, corpus, metrics } = {})
   const subsequentLimit = Math.min(limits.max_append, limits.max_candidates - includedBase.length)
   const { isAgg, isDateLookup } = portQueryTraits(question.trim())
   const needsIndexes = (subsequentLimit > 0 || (includedBase.length && typeof select === 'function')) && records.length
+  const activeCursor = indexCursor ?? activeCorpus.indexCursor ?? null
   let indexCacheHit = false
+  let indexMode = 'none'
   let indexes = {}
+  let indexesAreShared = false
   if (needsIndexes) {
-    if (slice.indexes) {
+    if (activeCursor && !disableIncrementalIndex && process.env.REME_TWINWAKE_R1_OPT !== '0') {
+      const acquired = acquirePortIndexes(records, activeCursor, { disableIncrementalIndex })
+      indexes = acquired.indexes
+      indexCacheHit = acquired.indexCacheHit
+      indexMode = acquired.indexMode
+      indexesAreShared = acquired.shared
+    } else if (slice.indexes) {
       indexes = slice.indexes
       indexCacheHit = true
+      indexMode = 'slice'
     } else {
       indexes = buildPortIndexes(records)
       slice.indexes = indexes
+      indexMode = 'full'
     }
   }
   if (metrics && typeof metrics === 'object') {
     metrics.corpus_cache_hit = hasCorpus
     metrics.slice_cache_hit = sliceCacheHit
     metrics.index_cache_hit = indexCacheHit
+    metrics.index_mode = indexMode
   }
   const appended_source_ids = []
   if (subsequentLimit > 0 && records.length) {
@@ -586,6 +722,18 @@ export async function retrieve(request, { select, audit, corpus, metrics } = {})
   }
   let selection = null
   let selected_source_ids = []
+  // Snapshot df before awaiting select() so concurrent requests advancing/rewinding
+  // a shared incremental cursor can never mutate DF statistics used by checkCard().
+  const cardActiveIndex = (
+    indexesAreShared &&
+    indexes.activeIndex?.df &&
+    candidate_source_ids.length &&
+    selectionLimit &&
+    limits.max_model_tokens &&
+    typeof select === 'function'
+  )
+    ? { df: new Map(indexes.activeIndex.df) }
+    : indexes.activeIndex
   if (!candidate_source_ids.length) trace.fallback_reason = 'empty_candidates'
   else if (!selectionLimit) trace.fallback_reason = 'selection_disabled'
   else if (!limits.max_model_tokens) trace.fallback_reason = 'model_budget_zero'
@@ -618,7 +766,7 @@ export async function retrieve(request, { select, audit, corpus, metrics } = {})
   }
   if (trace.selection_path === 'fallback') selected_source_ids = candidate_source_ids.slice(0, selectionLimit)
   const card = trace.selection_path === 'model'
-    ? checkCard(selection, candidatesFor(selected_source_ids, bySource, visible), question, indexes.activeIndex, records.length, tzOffsetMinutes)
+    ? checkCard(selection, candidatesFor(selected_source_ids, bySource, visible), question, cardActiveIndex, records.length, tzOffsetMinutes)
     : { link: '', must: [], avoid: '', active: false, sources: { link: [], must: [], avoid: [] } }
   trace.selected_count = selected_source_ids.length
   if (typeof audit === 'function') await audit({ ...trace })

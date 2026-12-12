@@ -5,7 +5,7 @@ import datetime
 import os
 from typing import Final
 
-from ._ranking import HYBRID_CANDIDATES, fuse_search_candidates
+from ._ranking import HYBRID_CANDIDATES, demote_daily_index_hits, fuse_search_candidates
 from ._section_budget import BUDGET, assemble_search_context, count_tokens
 from ._source_format import ALL_RETURNED_MESSAGE, NO_RESULTS_MESSAGE, render_chunk_entries
 from ._tool_context import _ToolContextMixin
@@ -303,6 +303,9 @@ class SearchStep(_ToolContextMixin, BaseStep):
 
         if min_score > 0.0:
             fused = [c for c in fused if c.score >= min_score]
+
+        # A derived day index is link rows only: keep its score, rank it below notes.
+        fused = demote_daily_index_hits(fused, str(self.config_value("daily_dir") or "daily"))
 
         pre_dedup_count = len(fused)
         dedup: dict | None = None

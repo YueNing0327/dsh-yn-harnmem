@@ -1,5 +1,6 @@
 """Ranking parameters shared by index search steps."""
 
+import re
 from math import isfinite, sqrt
 from statistics import mean
 from typing import Final
@@ -66,3 +67,24 @@ async def fuse_search_candidates(
         scores["score"] = _VECTOR_WEIGHT * vector_z.get(key, 0.0) + _KEYWORD_WEIGHT * keyword_z.get(key, 0.0)
         results.append(chunk.model_copy(update={"scores": scores}))
     return sorted(results, key=lambda chunk: chunk.score, reverse=True)
+
+
+_DAILY_INDEX_NAME = re.compile(r"\d{4}-\d{2}-\d{2}\.md")
+
+
+def is_daily_index_path(path: str, daily_dir: str = "daily") -> bool:
+    """True only for the derived ``<daily_dir>/YYYY-MM-DD.md`` day index page."""
+    prefix = f"{str(daily_dir or 'daily').strip('/')}/"
+    if not path.startswith(prefix):
+        return False
+    return bool(_DAILY_INDEX_NAME.fullmatch(path[len(prefix):]))
+
+
+def demote_daily_index_hits(chunks: list[FileChunk], daily_dir: str = "daily") -> list[FileChunk]:
+    """Keep fused scores but rank day-index link rows below real note chunks.
+
+    The day index is a derived page whose body is one ``- [[path]] name: ...`` row
+    per note. Those rows match almost any query, so the page outscores the note it
+    points at. This is a stable rank demotion: scores are untouched.
+    """
+    return sorted(chunks, key=lambda chunk: is_daily_index_path(chunk.path, daily_dir))

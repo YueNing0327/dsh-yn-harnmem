@@ -664,7 +664,12 @@ class _PersistentBridge:
                     gen.pending_rpc[req_id] = rpc_fut
                     try:
                         await gen.write_line(
-                            {"type": "upsert_sources", "req_id": req_id, "sources": delta_sources},
+                            {
+                                "type": "upsert_sources",
+                                "req_id": req_id,
+                                "sources": delta_sources,
+                                "source_hashes": [h for _, h in delta_pairs],
+                            },
                             deadline=deadline,
                             stage="sync",
                         )
@@ -780,6 +785,7 @@ class _PersistentBridge:
                 }
                 if visible_source_ids is not None:
                     payload["visible_source_ids"] = visible_source_ids
+                    payload["expected_source_hashes"] = list(source_hashes)
                 elif corpus_fingerprint:
                     payload["corpus_fingerprint"] = corpus_fingerprint
                 await gen.write_line(payload, deadline=prepare_deadline, stage="prepare")
@@ -1005,7 +1011,12 @@ class _BridgePool:
                     gen.pending_rpc[req_id] = rpc_fut
                     try:
                         await gen.write_line(
-                            {"type": "upsert_sources", "req_id": req_id, "sources": delta_sources},
+                            {
+                                "type": "upsert_sources",
+                                "req_id": req_id,
+                                "sources": delta_sources,
+                                "source_hashes": [h for _, h in delta_pairs],
+                            },
                             deadline=deadline,
                             stage="sync",
                         )

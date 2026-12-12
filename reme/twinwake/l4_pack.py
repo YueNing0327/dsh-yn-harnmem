@@ -9,6 +9,7 @@ from __future__ import annotations
 import calendar
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
+import os
 import re
 
 DEFAULT_BUDGET = 4500
@@ -25,6 +26,12 @@ ANTI_FABRICATION_CONTRACT = (
     "2. 作答时自然带出与问题紧邻的关键数字、金额、规格、对象关系及动作/未落地状态。\n"
     "3. 若记忆未记载相关细节，或已过计划/约定日期但无后续结果记录，如实说明未知或暂无后续，严禁编造。"
 )
+
+
+def r2_guard_enabled() -> bool:
+    """Return whether extended deterministic non-standard date anchors are enabled (default True)."""
+    val = os.environ.get("REME_TWINWAKE_R2_GUARD", "1").strip().lower()
+    return val not in ("0", "false", "off", "no")
 
 _WEEKDAY_NAMES = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 _WEEKDAY_INDEX = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
@@ -52,6 +59,38 @@ _N_DAYS_LATER_RE = re.compile(
     r"(?:(?:再过|过|等)([一二三四五六七八九十两\d]{1,2})|(?<![一二三四五六七八九十两\d])([一二三四五六七八九十两\d]{1,2}))\s*天(?:后|之后|以后)"
     r"|(?:观察|等|过)?(一|两|二)(?:周|星期|礼拜)(?:后|之后|以后)"
 )
+
+# Extended deterministic non-standard relative date anchors (guarded by REME_TWINWAKE_R2_GUARD)
+_REL_YEAR_OFFSETS = {
+    "大前年": -3,
+    "前年": -2,
+    "去年": -1,
+    "今年": 0,
+    "明年": 1,
+    "后年": 2,
+    "大后年": 3,
+}
+_WEEKEND_DAY_RE = re.compile(
+    r"((?:上|下){1,2}|这|本)周末(?:的)?(?:周|星期|礼拜)([六日天])"
+)
+_NATIONAL_DAY_OFFSET_RE = re.compile(
+    r"(?:(大前年|大后年|前年|后年|去年|明年|今年)(?:的)?)?国庆(?:节)?(?:假期)?(?:的)?(?:第([1-7一二三四五六七])天|头一天)"
+)
+_NEW_YEAR_DAY_RE = re.compile(
+    r"(?:(大前年|大后年|前年|后年|去年|明年|今年)(?:的)?)?元旦(?:节|当天)?"
+)
+_NEW_YEAR_EVE_RE = re.compile(
+    r"(?:(大前年|大后年|前年|后年|去年|明年|今年)(?:的)?)?跨年(?:夜|(?!(?:预算|项目|合同|订单|账|报表|结算|计划|方案|业绩|指标|周期|度|份|龄)))"
+)
+_EXPLICIT_YEAR_BEFORE_RE = re.compile(r"((?:19|20)\d{2})\s*年(?:的)?$")
+_AMBIGUOUS_YEAR_BEFORE_RE = re.compile(
+    r"(?:[\u4e00-\u9fff\d]{1,4}年(?:前|后|底|末|初)?|每(?:逢|次|到|个|届|回|一(?:年|次)))(?:的)?$"
+)
+_CLAUSE_YEAR_CUE_RE = re.compile(
+    r"(?:(?:大前年|大后年|前年|后年|去年|明年|今年|那年|当年|往年|历年|每年|某年)|"
+    r"[\u4e00-\u9fff\d]{1,4}年(?:前|后|底|末|初)?|每(?:逢|次|到|个|届|回|一(?:年|次)))"
+)
+_ALREADY_ANCHORED_BEFORE_RE = re.compile(r"[(（]\s*\d{4}-\d{2}-\d{2}[^)）]{0,8}[)）]\s*(?:的)?$")
 
 # Only calendar-date / weekday labels are computable from relative date words;
 # NEVER strip clock time / duration / meeting-time slots (e.g. 会议时间, 具体时间).
@@ -201,10 +240,80 @@ def annotate_relative_dates_with_hits(
         if n_days and 1 <= n_days <= 60:
             add_hit(m.start(), m.end(), base + timedelta(days=n_days))
 
-    # 5) Fixed day offsets (昨天/昨晚/前天/明天/后天/大后天)
+    # 5) Fixed day offsets (昨天/昨晚/前天/明天/后天/大后天; naturally handles cross-year 12-31/01-01)
     for delta, pattern in _FIXED_OFFSET_SPECS:
         for m in pattern.finditer(text):
             add_hit(m.start(), m.end(), base + timedelta(days=delta))
+
+    # 6) Extended deterministic non-standard anchors (single-day qualified weekends & fixed Gregorian holidays)
+    if r2_guard_enabled():
+        def _preceded_by_date_anchor(start: int) -> bool:
+            pos = start
+            while pos > 0 and text[pos - 1] in (" ", "\t", "的"):
+                pos -= 1
+            if pos > 0 and (pos - 1) in taken:
+                return True
+            before = text[max(0, start - 24):start]
+            return bool(_ALREADY_ANCHORED_BEFORE_RE.search(before))
+
+        def _explicit_year_before(start: int) -> int | None:
+            before = text[max(0, start - 8):start]
+            m_yr = _EXPLICIT_YEAR_BEFORE_RE.search(before)
+            return int(m_yr.group(1)) if m_yr else None
+
+        def _resolve_holiday_year(
+            yr_mod: str | None,
+            start: int,
+            *,
+            dec_rolls_next_year: bool = False,
+        ) -> int | None:
+            if yr_mod is not None:
+                return base.year + _REL_YEAR_OFFSETS[yr_mod]
+            explicit_yr = _explicit_year_before(start)
+            if explicit_yr is not None:
+                return explicit_yr
+            before = text[max(0, start - 10):start]
+            if _AMBIGUOUS_YEAR_BEFORE_RE.search(before):
+                return None
+            clause_prefix = _CLAUSE_SPLIT_RE.split(text[max(0, start - 16):start])[-1]
+            if _CLAUSE_YEAR_CUE_RE.search(clause_prefix):
+                return None
+            if dec_rolls_next_year and base.month == 12:
+                return base.year + 1
+            return base.year
+
+        for m in _WEEKEND_DAY_RE.finditer(text):
+            mod, wk = m.group(1), m.group(2)
+            weeks = -len(mod) if mod.startswith("上") else (len(mod) if mod.startswith("下") else 0)
+            target = monday + timedelta(days=weeks * 7 + _WEEKDAY_INDEX[wk])
+            add_hit(m.start(), m.end(), target)
+
+        for m in _NATIONAL_DAY_OFFSET_RE.finditer(text):
+            if _preceded_by_date_anchor(m.start()):
+                continue
+            yy = _resolve_holiday_year(m.group(1), m.start())
+            if yy is None:
+                continue
+            day_tok = m.group(2)
+            day = _parse_cn_int(day_tok) if day_tok else 1
+            if day and 1 <= day <= 7:
+                add_hit(m.start(), m.end(), date(yy, 10, day))
+
+        for m in _NEW_YEAR_DAY_RE.finditer(text):
+            if _preceded_by_date_anchor(m.start()):
+                continue
+            yy = _resolve_holiday_year(m.group(1), m.start(), dec_rolls_next_year=True)
+            if yy is None:
+                continue
+            add_hit(m.start(), m.end(), date(yy, 1, 1))
+
+        for m in _NEW_YEAR_EVE_RE.finditer(text):
+            if _preceded_by_date_anchor(m.start()):
+                continue
+            yy = _resolve_holiday_year(m.group(1), m.start())
+            if yy is None:
+                continue
+            add_hit(m.start(), m.end(), date(yy, 12, 31))
 
     if not hits:
         return text, []

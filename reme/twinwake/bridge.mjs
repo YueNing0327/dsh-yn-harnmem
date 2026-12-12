@@ -1,8 +1,9 @@
 import { performance } from 'node:perf_hooks'
 import { createInterface } from 'node:readline'
-import { corpusFromParsed, parseSingleSource, prepareCorpus, retrieve } from './core.mjs'
+import { corpusFromParsed, createIndexCursor, parseSingleSource, prepareCorpus, retrieve } from './core.mjs'
 
 const CORPUS_CACHE_LIMIT = 8
+const VISIBLE_CORPUS_CACHE_LIMIT = 8
 const SOURCE_STORE_LIMIT = 65536
 const CANCELLED_CACHE_LIMIT = 512
 const DEFAULT_SELECTOR_SWEEP_MS = (() => {
@@ -11,6 +12,8 @@ const DEFAULT_SELECTOR_SWEEP_MS = (() => {
 })()
 
 const corpusCache = new Map()
+const visibleCorpusCache = new Map()
+const bridgeIndexCursor = createIndexCursor()
 const sourceStore = new Map()
 const pendingSelections = new Map()
 const cancelledRequests = new Set()
@@ -28,36 +31,61 @@ function markCancelled(reqId) {
   }
 }
 
-function upsertSourceEntry(raw) {
+function upsertSourceEntry(raw, hash = null) {
   const entry = parseSingleSource(raw)
+  entry.contentHash = typeof hash === 'string' && hash ? hash : null
   const id = entry.source.source_id
-  if (sourceStore.has(id)) sourceStore.delete(id)
+  const existed = sourceStore.has(id)
+  if (existed) {
+    sourceStore.delete(id)
+    visibleCorpusCache.clear()
+  }
   sourceStore.set(id, entry)
   if (sourceStore.size > SOURCE_STORE_LIMIT) {
     const oldest = sourceStore.keys().next().value
     sourceStore.delete(oldest)
+    visibleCorpusCache.clear()
   }
   return entry
 }
 
-function resolveVisibleCorpus(visibleSourceIds) {
+function resolveVisibleCorpus(visibleSourceIds, expectedHashes = null) {
   const parsed = []
   const missing = []
   const seen = new Set()
-  for (const id of visibleSourceIds) {
+  const checkHashes = Array.isArray(expectedHashes) && expectedHashes.length === visibleSourceIds.length
+  for (let i = 0; i < visibleSourceIds.length; i += 1) {
+    const id = visibleSourceIds[i]
     if (typeof id !== 'string' || !id || seen.has(id)) {
       throw new TypeError('Expected a unique, nonempty source_id')
     }
     seen.add(id)
     const entry = sourceStore.get(id)
-    if (!entry) {
+    const expectedHash = checkHashes && typeof expectedHashes[i] === 'string' && expectedHashes[i] ? expectedHashes[i] : null
+    if (!entry || (expectedHash && entry.contentHash !== expectedHash)) {
       missing.push(id)
     } else {
       parsed.push(entry)
     }
   }
   if (missing.length) return { missing, corpus: null }
-  return { missing: null, corpus: corpusFromParsed(parsed) }
+  if (process.env.REME_TWINWAKE_R1_OPT === '0') {
+    return { missing: null, corpus: corpusFromParsed(parsed) }
+  }
+  const visibleKey = JSON.stringify(visibleSourceIds)
+  const cached = visibleCorpusCache.get(visibleKey)
+  if (cached) {
+    visibleCorpusCache.delete(visibleKey)
+    visibleCorpusCache.set(visibleKey, cached)
+    return { missing: null, corpus: cached }
+  }
+  const corpus = corpusFromParsed(parsed, { indexCursor: bridgeIndexCursor })
+  visibleCorpusCache.set(visibleKey, corpus)
+  if (visibleCorpusCache.size > VISIBLE_CORPUS_CACHE_LIMIT) {
+    const oldest = visibleCorpusCache.keys().next().value
+    visibleCorpusCache.delete(oldest)
+  }
+  return { missing: null, corpus }
 }
 
 function getCachedCorpus(fingerprint) {
@@ -99,7 +127,7 @@ function cancelRequest(reqId, reason = 'model_cancelled') {
 }
 
 async function handleRetrieve(msg) {
-  const { req_id, request, has_selector, corpus_fingerprint, visible_source_ids } = msg
+  const { req_id, request, has_selector, corpus_fingerprint, visible_source_ids, expected_source_hashes } = msg
   const t0 = performance.now()
   let selectSentAt = null
   let selectReturnedAt = null
@@ -114,7 +142,7 @@ async function handleRetrieve(msg) {
   try {
     let corpus = null
     if (Array.isArray(visible_source_ids)) {
-      const { missing, corpus: built } = resolveVisibleCorpus(visible_source_ids)
+      const { missing, corpus: built } = resolveVisibleCorpus(visible_source_ids, expected_source_hashes)
       if (missing) {
         if (!cancelledRequests.has(req_id)) {
           send({ type: 'sources_missing', req_id, missing_ids: missing })
@@ -266,12 +294,13 @@ async function main() {
       } else if (msg.type === 'cancel') {
         cancelRequest(msg.req_id, typeof msg.reason === 'string' && msg.reason ? msg.reason : 'model_cancelled')
       } else if (msg.type === 'upsert_sources') {
-        const { req_id, sources } = msg
+        const { req_id, sources, source_hashes } = msg
         const t0 = performance.now()
         try {
           if (!Array.isArray(sources)) throw new TypeError('Expected sources array')
-          for (const raw of sources) {
-            upsertSourceEntry(raw)
+          const hashes = Array.isArray(source_hashes) && source_hashes.length === sources.length ? source_hashes : null
+          for (let i = 0; i < sources.length; i += 1) {
+            upsertSourceEntry(sources[i], hashes ? hashes[i] : null)
           }
           send({
             type: 'upserted',
